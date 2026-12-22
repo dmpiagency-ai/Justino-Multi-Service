@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useRef, useState } from 'react';
-import gsap from 'gsap';
-import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { ArrowUpRight, Check, Copy } from 'lucide-react';
 import {
   BRAND_INFO,
@@ -13,7 +11,6 @@ import {
   validateCustomRequest,
 } from '../utils/scrolly';
 
-gsap.registerPlugin(ScrollTrigger);
 
 interface ClosingChapterProps {
   enableReveals?: boolean;
@@ -67,11 +64,9 @@ export function ClosingChapter({
     const section = sectionRef.current;
     if (!section) return;
 
-    const isCoarseOrMobile =
+    const prefersReducedMotion =
       typeof window !== 'undefined' &&
-      (window.innerWidth < 1024 ||
-        window.matchMedia?.('(pointer: coarse)').matches ||
-        window.matchMedia?.('(hover: none)').matches);
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
 
     // Lightweight IntersectionObserver tracks Chapter 06 active state with zero ScrollTrigger overhead
     let activeIo: IntersectionObserver | null = null;
@@ -89,86 +84,58 @@ export function ClosingChapter({
       activeIo.observe(section);
     }
 
-    // Desktop fine-pointer keeps scrubbed parallax; mobile/touch skips GSAP scrub loops for silky 1:1 native scroll
-    const ctx =
-      enableReveals && !isCoarseOrMobile
-        ? gsap.context(() => {
-            if (stageRef.current) {
-              gsap.fromTo(
-                stageRef.current,
-                { opacity: 0.4, y: 28 },
-                {
-                  opacity: 1,
-                  y: 0,
-                  ease: 'none',
-                  force3D: true,
-                  scrollTrigger: {
-                    trigger: section,
-                    start: 'top 94%',
-                    end: 'top 42%',
-                    scrub: 0.4,
-                  },
-                }
-              );
-            }
-
-            if (footerWordmarkRef.current && wordmarkLine1Ref.current) {
-              gsap.fromTo(
-                wordmarkLine1Ref.current,
-                { xPercent: -3.2, yPercent: 18, opacity: 0.42 },
-                {
-                  xPercent: 0,
-                  yPercent: 0,
-                  opacity: 1,
-                  ease: 'none',
-                  force3D: true,
-                  scrollTrigger: {
-                    trigger: footerWordmarkRef.current,
-                    start: 'top 98%',
-                    end: 'bottom bottom',
-                    scrub: 0.45,
-                  },
-                }
-              );
-            }
-
-            if (footerWordmarkRef.current && wordmarkLine2Ref.current) {
-              gsap.fromTo(
-                wordmarkLine2Ref.current,
-                { xPercent: 3.4, yPercent: 26, opacity: 0.34 },
-                {
-                  xPercent: 0,
-                  yPercent: 0,
-                  opacity: 1,
-                  ease: 'none',
-                  force3D: true,
-                  scrollTrigger: {
-                    trigger: footerWordmarkRef.current,
-                    start: 'top 98%',
-                    end: 'bottom bottom',
-                    scrub: 0.45,
-                  },
-                }
-              );
-            }
-          }, section)
-        : null;
-
+    // One-shot GPU-composited entrance reveals for stage & monumental wordmark:
+    // immune to FAQ accordion height changes above #contacto and identical across mobile & desktop.
+    const stageEl = stageRef.current;
+    const wmEl = footerWordmarkRef.current;
+    let stageIo: IntersectionObserver | null = null;
     let wordmarkIo: IntersectionObserver | null = null;
-    if (typeof IntersectionObserver !== 'undefined' && footerWordmarkRef.current) {
-      const wm = footerWordmarkRef.current;
-      wordmarkIo = new IntersectionObserver(
-        ([entry]) => {
-          wm.dataset.inView = entry?.isIntersecting ? 'true' : 'false';
-        },
-        { rootMargin: '120px 0px' }
-      );
-      wordmarkIo.observe(wm);
+
+    if (!enableReveals || prefersReducedMotion || typeof IntersectionObserver === 'undefined') {
+      if (stageEl) stageEl.dataset.revealed = 'true';
+      if (wmEl) {
+        wmEl.dataset.revealed = 'true';
+        wmEl.dataset.inView = 'true';
+      }
+    } else {
+      if (stageEl) {
+        if (stageEl.getBoundingClientRect().top <= window.innerHeight * 0.96) {
+          stageEl.dataset.revealed = 'true';
+        } else {
+          stageIo = new IntersectionObserver(
+            ([entry]) => {
+              if (entry && (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.96)) {
+                stageEl.dataset.revealed = 'true';
+                stageIo?.disconnect();
+              }
+            },
+            { rootMargin: '0px 0px 4% 0px', threshold: 0.01 }
+          );
+          stageIo.observe(stageEl);
+        }
+      }
+
+      if (wmEl) {
+        if (wmEl.getBoundingClientRect().top <= window.innerHeight * 0.98) {
+          wmEl.dataset.revealed = 'true';
+        }
+        wordmarkIo = new IntersectionObserver(
+          ([entry]) => {
+            const visible = Boolean(entry?.isIntersecting);
+            wmEl.dataset.inView = visible ? 'true' : 'false';
+            if (visible || (entry && entry.boundingClientRect.top <= window.innerHeight * 0.98)) {
+              wmEl.dataset.revealed = 'true';
+            }
+          },
+          { rootMargin: '120px 0px' }
+        );
+        wordmarkIo.observe(wmEl);
+      }
     }
 
     return () => {
       activeIo?.disconnect();
-      ctx?.revert();
+      stageIo?.disconnect();
       wordmarkIo?.disconnect();
     };
   }, [enableReveals]);
@@ -194,11 +161,11 @@ export function ClosingChapter({
       id={CLOSING_CHAPTER.id}
       data-testid="chapter-contacto"
       data-chapter-index={CLOSING_CHAPTER.index}
-      className="relative w-full min-h-0 lg:min-h-[100svh] bg-canvas-dark text-ivory flex flex-col justify-between pt-24 pb-0 md:pt-28 md:pb-0 overflow-x-clip"
+      className="relative w-full min-h-0 lg:min-h-[100svh] bg-canvas-dark text-ivory flex flex-col justify-between pt-24 pb-0 md:pt-28 md:pb-0 overflow-x-clip [contain:layout_style_paint]"
     >
       <div
         ref={stageRef}
-        className="relative z-10 max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 my-auto py-4 md:py-8 box-border will-change-transform"
+        className="closing-stage-reveal relative z-10 max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 my-auto py-4 md:py-8 box-border will-change-transform"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-16 items-start">
           {/* Left Conversion Statement */}
@@ -551,13 +518,13 @@ export function ClosingChapter({
           <div className="w-full px-2 sm:px-5 md:px-8 flex flex-col items-center justify-end text-center box-border">
             <span
               ref={wordmarkLine1Ref}
-              className="footer-wordmark-text block w-full font-display font-extrabold text-[clamp(4.2rem,20.2vw,17.2rem)] leading-[0.94] tracking-[-0.048em] whitespace-nowrap will-change-transform"
+              className="footer-wordmark-text footer-wordmark-line-1 block w-full font-display font-extrabold text-[clamp(4.2rem,20.2vw,17.2rem)] leading-[0.94] tracking-[-0.048em] whitespace-nowrap will-change-transform"
             >
               Justino
             </span>
             <span
               ref={wordmarkLine2Ref}
-              className="footer-wordmark-text block w-full font-editorial-serif italic font-semibold text-[clamp(2.6rem,12.8vw,11.6rem)] leading-[0.96] tracking-[-0.025em] whitespace-nowrap mt-1 sm:mt-2 lg:mt-2.5 pr-2 will-change-transform"
+              className="footer-wordmark-text footer-wordmark-line-2 block w-full font-editorial-serif italic font-semibold text-[clamp(2.6rem,12.8vw,11.6rem)] leading-[0.96] tracking-[-0.025em] whitespace-nowrap mt-1 sm:mt-2 lg:mt-2.5 pr-2 will-change-transform"
             >
               Multi-Service
             </span>

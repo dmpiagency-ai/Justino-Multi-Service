@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from 'react';
+import { memo, useCallback, useEffect, useRef, useState } from 'react';
 import {
   MapPin,
   MessageCircle,
@@ -94,7 +94,7 @@ const FAQ_BODY_ANCHORS: Record<string, string> = {
  *  3. Categorias: Single Compact Horizontal Chip Rail with right fade
  *  4. Dúvidas frequentes: Minimal Hairline Accordion with active surface lift
  */
-export function EditorialSections({
+export const EditorialSections = memo(function EditorialSections({
   enableReveals = true,
   onSelectChapter,
 }: EditorialSectionsProps) {
@@ -126,7 +126,8 @@ export function EditorialSections({
     [onSelectChapter]
   );
 
-  // One-shot IntersectionObserver per section: fires smooth staggered GPU reveals once, then disconnects.
+  // Eager one-shot IntersectionObserver per section: reveals smoothly right as each section enters
+  // the viewport (and immediately for any section already above/inside the viewport on fast scroll or anchor jump).
   useEffect(() => {
     const root = containerRef.current;
     if (!root) return;
@@ -143,20 +144,34 @@ export function EditorialSections({
       return;
     }
 
+    const revealIfInOrAboveViewport = (sec: HTMLElement) => {
+      const rect = sec.getBoundingClientRect();
+      if (rect.top <= window.innerHeight * 0.98) {
+        sec.dataset.revealed = 'true';
+        return true;
+      }
+      return false;
+    };
+
     const observer = new IntersectionObserver(
       (entries) => {
         for (const entry of entries) {
-          if (entry.isIntersecting) {
-            const target = entry.target as HTMLElement;
+          const target = entry.target as HTMLElement;
+          if (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.98) {
             target.dataset.revealed = 'true';
             observer.unobserve(target);
           }
         }
       },
-      { rootMargin: '0px 0px -8% 0px', threshold: 0.08 }
+      { rootMargin: '0px 0px 4% 0px', threshold: 0.01 }
     );
 
-    sections.forEach((sec) => observer.observe(sec));
+    sections.forEach((sec) => {
+      if (sec.dataset.revealed === 'true') return;
+      if (!revealIfInOrAboveViewport(sec)) {
+        observer.observe(sec);
+      }
+    });
     return () => observer.disconnect();
   }, [enableReveals]);
 
@@ -333,7 +348,7 @@ export function EditorialSections({
         id="presenca"
         data-testid="section-presenca"
         data-revealed="false"
-        className="ed-section relative w-full pt-18 pb-12 sm:pt-20 md:pt-24 md:pb-16 scroll-mt-0 overflow-x-clip"
+        className="ed-section relative w-full pt-18 pb-12 sm:pt-20 md:pt-24 md:pb-16 scroll-mt-0 overflow-x-clip [contain:layout_style_paint]"
       >
         <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
@@ -354,7 +369,7 @@ export function EditorialSections({
               </div>
 
               <h2
-                style={{ transitionDelay: '50ms' }}
+                style={{ transitionDelay: '35ms' }}
                 className="ed-text-in mt-3 font-editorial-display font-medium text-[1.92rem] sm:text-[2.55rem] lg:text-[2.9rem] leading-[1.07] tracking-[-0.032em] antialiased"
               >
                 <span className="block text-[#0D0E10]">
@@ -366,7 +381,7 @@ export function EditorialSections({
               </h2>
 
               <p
-                style={{ transitionDelay: '105ms' }}
+                style={{ transitionDelay: '70ms' }}
                 className="ed-text-in mt-3.5 lg:mt-4 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.55] text-[#525660] max-w-[44ch] antialiased"
               >
                 {renderAnchorBody(PRESENCE_SECTION.summary, PRESENCE_SUMMARY_ANCHOR, 'light')}
@@ -382,7 +397,7 @@ export function EditorialSections({
               {featuredPillar && (
                 <article
                   data-testid="bento-card-01"
-                  style={{ transitionDelay: '115ms' }}
+                  style={{ transitionDelay: '80ms' }}
                   className="ed-card-in col-span-2 rounded-[24px] bg-[#0D0E10] text-[#F8F8F6] p-5 sm:p-6 lg:p-7 flex flex-col justify-between gap-5"
                 >
                   <div className="flex items-center justify-between gap-3">
@@ -424,7 +439,7 @@ export function EditorialSections({
                   <article
                     key={pillar.id}
                     data-testid={`bento-card-0${idx + 2}`}
-                    style={{ transitionDelay: `${180 + idx * 65}ms` }}
+                    style={{ transitionDelay: `${125 + idx * 45}ms` }}
                     className={`ed-card-in col-span-1 h-full rounded-[20px] px-4 py-5 sm:p-5 flex flex-col justify-start text-[#0D0E10] ${
                       isStone
                         ? 'bg-[#EAEAE6] border border-[#0D0E10]/6'
@@ -473,7 +488,7 @@ export function EditorialSections({
         id="processo"
         data-testid="section-processo"
         data-revealed="false"
-        className="ed-section relative w-full py-12 md:py-16 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip"
+        className="ed-section relative w-full py-12 md:py-16 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip [contain:layout_style_paint]"
       >
         <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
@@ -591,7 +606,7 @@ export function EditorialSections({
         data-testid="section-categorias"
         data-revealed="false"
         aria-labelledby="categorias-heading"
-        className="ed-section relative w-full py-8 md:py-10 border-t border-[#0D0E10]/8 overflow-x-clip"
+        className="ed-section relative w-full py-8 md:py-10 border-t border-[#0D0E10]/8 overflow-x-clip [contain:layout_style_paint]"
       >
         <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 lg:gap-12 items-center">
@@ -645,7 +660,7 @@ export function EditorialSections({
         id="duvidas"
         data-testid="section-duvidas"
         data-revealed="false"
-        className="ed-section relative w-full pt-12 pb-16 md:pt-16 md:pb-20 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip"
+        className="ed-section relative w-full pt-12 pb-16 md:pt-16 md:pb-20 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip [contain:layout_style_paint]"
       >
         <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
@@ -753,4 +768,4 @@ export function EditorialSections({
       </section>
     </div>
   );
-}
+});

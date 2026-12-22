@@ -285,3 +285,56 @@ export class FrameBudgetWatchdog {
     this.downgraded = false;
   }
 }
+
+/**
+ * Exponential moving-average frame-time guard for 120Hz/60Hz sub-frame crossfade.
+ * Monitors active scrolling frame times and trips automatically if the rolling average
+ * exceeds `thresholdMs` (default 16ms on mobile) after `minSamples` warm-up frames,
+ * dropping the second `drawImage` pass to lock in smooth frame pacing.
+ */
+export class MovingAverageFrameGuard {
+  private emaMs = 0;
+  private samples = 0;
+  private tripped = false;
+  private readonly thresholdMs: number;
+  private readonly alpha: number;
+  private readonly minSamples: number;
+
+  constructor(thresholdMs = 16, alpha = 0.2, minSamples = 8) {
+    this.thresholdMs = thresholdMs;
+    this.alpha = alpha;
+    this.minSamples = minSamples;
+  }
+
+  record(frameDeltaMs: number): boolean {
+    if (this.tripped) return true;
+    // Ignore idle gaps or tab switches (> 120ms)
+    if (!Number.isFinite(frameDeltaMs) || frameDeltaMs <= 0 || frameDeltaMs > 120) {
+      return false;
+    }
+    this.samples += 1;
+    this.emaMs =
+      this.samples === 1
+        ? frameDeltaMs
+        : this.emaMs * (1 - this.alpha) + frameDeltaMs * this.alpha;
+    if (this.samples >= this.minSamples && this.emaMs > this.thresholdMs) {
+      this.tripped = true;
+      return true;
+    }
+    return false;
+  }
+
+  getAverageMs(): number {
+    return this.emaMs;
+  }
+
+  isTripped(): boolean {
+    return this.tripped;
+  }
+
+  reset(): void {
+    this.emaMs = 0;
+    this.samples = 0;
+    this.tripped = false;
+  }
+}

@@ -430,14 +430,14 @@ export function TopBar({
               onScrollToStart();
             }}
             style={{ transformOrigin: 'left center' }}
-            className={`pointer-events-auto h-[46px] md:h-[50px] px-4 sm:px-5 rounded-full inline-flex items-center whitespace-nowrap shrink-0 will-change-transform active:scale-[0.96] transition-[background-color,border-color,box-shadow,color,scale] duration-250 ${
+            className={`pointer-events-auto h-[46px] md:h-[50px] px-4 sm:px-5 rounded-full inline-flex items-center whitespace-nowrap shrink-0 will-change-transform active:scale-[0.96] transition-[background-color,border-color,color,scale] duration-250 ${
               isMenuOpen
-                ? 'bg-canvas-dark/75 backdrop-blur-xl touch-no-blur glass-pill-dark border border-white/14 shadow-[0_10px_30px_rgba(0,0,0,0.42)] focus-ivory'
+                ? 'bg-[#0D0E10]/85 border border-white/14 shadow-[0_10px_30px_rgba(0,0,0,0.42)] focus-ivory'
                 : isLightHeader
-                  ? 'bg-[#F8F8F6]/90 backdrop-blur-md touch-no-blur border border-[#0D0E10]/10 shadow-[0_8px_24px_rgba(13,14,16,0.08)] focus-ink'
+                  ? 'bg-[#F8F8F6]/92 border border-[#0D0E10]/10 shadow-[0_8px_24px_rgba(13,14,16,0.08)] focus-ink'
                   : isOverEditorial
-                    ? 'bg-canvas-dark/86 backdrop-blur-xl touch-no-blur glass-pill-dark border border-white/16 shadow-[0_12px_34px_rgba(0,0,0,0.5)] focus-ivory'
-                    : 'bg-canvas-dark/36 backdrop-blur-xl touch-no-blur glass-pill-dark border border-white/14 shadow-[0_8px_24px_rgba(0,0,0,0.28)] focus-ivory'
+                    ? 'bg-[#0D0E10]/88 border border-white/16 shadow-[0_12px_34px_rgba(0,0,0,0.5)] focus-ivory'
+                    : 'bg-[#0D0E10]/85 border border-white/14 shadow-[0_8px_24px_rgba(0,0,0,0.28)] focus-ivory'
             }`}
           >
             <span className="inline-flex items-center gap-2 leading-none">
@@ -461,14 +461,14 @@ export function TopBar({
             ref={navIslandRef}
             aria-label="Secções principais"
             style={{ transformOrigin: 'center center' }}
-            className={`hidden lg:flex items-center gap-6 xl:gap-7 h-[50px] px-6 rounded-full will-change-transform transition-[background-color,border-color,box-shadow,opacity,scale] duration-250 ${
+            className={`hidden lg:flex items-center gap-6 xl:gap-7 h-[50px] px-6 rounded-full will-change-transform transition-[background-color,border-color,opacity,scale] duration-250 ${
               isMenuOpen
                 ? 'opacity-0 pointer-events-none scale-[0.98]'
                 : isLightHeader
-                  ? 'opacity-100 pointer-events-auto bg-[#F8F8F6]/90 backdrop-blur-md touch-no-blur border border-[#0D0E10]/10 shadow-[0_8px_24px_rgba(13,14,16,0.08)]'
+                  ? 'opacity-100 pointer-events-auto bg-[#F8F8F6]/92 border border-[#0D0E10]/10 shadow-[0_8px_24px_rgba(13,14,16,0.08)]'
                   : isOverEditorial
-                    ? 'opacity-100 pointer-events-auto bg-canvas-dark/86 backdrop-blur-xl touch-no-blur glass-pill-dark border border-white/16 shadow-[0_12px_34px_rgba(0,0,0,0.5)]'
-                    : 'opacity-100 pointer-events-auto bg-canvas-dark/36 backdrop-blur-xl touch-no-blur glass-pill-dark border border-white/14 shadow-[0_8px_24px_rgba(0,0,0,0.28)]'
+                    ? 'opacity-100 pointer-events-auto bg-[#0D0E10]/88 border border-white/16 shadow-[0_12px_34px_rgba(0,0,0,0.5)]'
+                    : 'opacity-100 pointer-events-auto bg-[#0D0E10]/85 border border-white/14 shadow-[0_8px_24px_rgba(0,0,0,0.28)]'
             }`}
           >
             {TOP_NAV_LINKS.map((link) => (
@@ -515,14 +515,14 @@ export function TopBar({
             aria-label={isMenuOpen ? 'Fechar menu' : 'Abrir menu'}
             onClick={() => setIsMenuOpen((prev) => !prev)}
             style={{ transformOrigin: 'right center' }}
-            className={`menu-toggle-btn pointer-events-auto w-[46px] h-[46px] md:w-[50px] md:h-[50px] rounded-full inline-flex items-center justify-center shrink-0 will-change-transform cursor-pointer active:scale-[0.94] transition-[background-color,border-color,box-shadow,color,scale] duration-250 ${
+            className={`menu-toggle-btn pointer-events-auto w-[46px] h-[46px] md:w-[50px] md:h-[50px] rounded-full inline-flex items-center justify-center shrink-0 will-change-transform cursor-pointer active:scale-[0.94] transition-[background-color,border-color,color,scale] duration-250 ${
               isMenuOpen
                 ? 'bg-ivory text-canvas-dark border border-ivory shadow-[0_12px_32px_rgba(0,0,0,0.45)] focus-ivory'
                 : isLightHeader
                   ? 'bg-[#0D0E10] text-[#F8F8F6] border border-[#0D0E10] shadow-[0_8px_22px_rgba(13,14,16,0.16)] hover:bg-[#0D0E10]/90 focus-ink'
                   : isOverEditorial
-                    ? 'bg-canvas-dark/86 backdrop-blur-xl touch-no-blur glass-pill-dark text-ivory border border-white/24 shadow-[0_12px_34px_rgba(0,0,0,0.5)] hover:border-white/40 focus-ivory'
-                    : 'bg-canvas-dark/36 backdrop-blur-xl touch-no-blur glass-pill-dark text-ivory border border-white/22 shadow-[0_8px_24px_rgba(0,0,0,0.28)] hover:border-white/40 focus-ivory'
+                    ? 'bg-[#0D0E10]/88 text-ivory border border-white/24 shadow-[0_12px_34px_rgba(0,0,0,0.5)] hover:border-white/40 focus-ivory'
+                    : 'bg-[#0D0E10]/85 text-ivory border border-white/22 shadow-[0_8px_24px_rgba(0,0,0,0.28)] hover:border-white/40 focus-ivory'
             }`}
           >
             {/* Precision 2-line morphing icon -> X */}

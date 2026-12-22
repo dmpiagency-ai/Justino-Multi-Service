@@ -821,6 +821,99 @@ test('computeDirectShowcaseProgress maps native scrollY directly to story and ex
   assert.ok(mobileDevTools.maxDecodeHeight <= 960);
 });
 
+test('computeDirectShowcaseProgress stays locked to rising editorial sheet when mobile URL bar expands viewportHeight', async () => {
+  const { computeDirectShowcaseProgress, computeContinuousStoryFrame } = await import('./scrolly');
+
+  // Stage is 100svh = 780px, storyDistance = 3900px, editorial top = 4680px.
+  // When mobile URL bar hides, live viewportHeight expands to 880px -> editorial enters viewport at scrollY = 3800px.
+  const beforeEnter = computeDirectShowcaseProgress(3799, 0, 3900, 780, 880);
+  assert.equal(beforeEnter.curtainProgress, 0);
+  assert.ok(beforeEnter.storyProgress > 0.99);
+
+  const atEnter = computeDirectShowcaseProgress(3800, 0, 3900, 780, 880);
+  assert.equal(atEnter.storyProgress, 1);
+  assert.equal(atEnter.curtainProgress, 0);
+
+  const midRise = computeDirectShowcaseProgress(3800 + 440, 0, 3900, 780, 880);
+  assert.equal(midRise.storyProgress, 1);
+  assert.equal(midRise.curtainProgress, 0.5);
+
+  const fullCover = computeDirectShowcaseProgress(4680, 0, 3900, 780, 880);
+  assert.equal(fullCover.storyProgress, 1);
+  assert.equal(fullCover.curtainProgress, 1);
+
+  // Chapter transition boundaries have smooth 0->1->0 midpointPeak and monotonic alpha handoff (zero snap)
+  const boundaries = [0.2, 0.4, 0.6, 0.8];
+  for (let b = 0; b < boundaries.length; b++) {
+    const half = b >= 1 ? 0.2 * 0.14 : 0.2 * 0.24;
+    const justIn = computeContinuousStoryFrame(boundaries[b] - half + 0.0005, 5).activeTransition;
+    const mid = computeContinuousStoryFrame(boundaries[b], 5).activeTransition;
+    const justOut = computeContinuousStoryFrame(boundaries[b] + half - 0.0005, 5).activeTransition;
+    assert.ok(justIn && mid && justOut, `Expected activeTransition across boundary ${b}`);
+    assert.ok(justIn.midpointPeak < 0.05, `Expected smooth start midpointPeak, got ${justIn.midpointPeak}`);
+    assert.ok(mid.midpointPeak > 0.95, `Expected full midpointPeak at center, got ${mid.midpointPeak}`);
+    assert.ok(justOut.midpointPeak < 0.05, `Expected smooth end midpointPeak, got ${justOut.midpointPeak}`);
+    assert.ok(justIn.outAlpha > 0.95 && justIn.inAlpha === 0);
+    assert.ok(justOut.outAlpha === 0 && justOut.inAlpha > 0.95);
+  }
+});
+
+test('computeSubFrameBlend crossfades strictly inside (0.04, 0.96) and MovingAverageFrameGuard trips above 16ms', async () => {
+  const { computeSubFrameBlend, stepResponsiveScrollProgress } = await import('./scrolly');
+  const { MovingAverageFrameGuard } = await import('./deviceTier');
+
+  // Exact integer frame & deadzone <= 0.04 -> no crossfade (blend = 0)
+  assert.deepEqual(computeSubFrameBlend(0, 11), { i0: 0, i1: 0, blend: 0 });
+  assert.deepEqual(computeSubFrameBlend(0.003, 11), { i0: 0, i1: 0, blend: 0 }); // pos = 0.03
+
+  // Upper deadzone >= 0.96 -> snaps to next integer frame (blend = 0)
+  assert.deepEqual(computeSubFrameBlend(0.097, 11), { i0: 1, i1: 1, blend: 0 }); // pos = 0.97
+
+  // Mid-range crossfade (0.04 < frac < 0.96) -> blends i0 -> i1 cleanly
+  const mid = computeSubFrameBlend(0.05, 11); // pos = 0.5
+  assert.equal(mid.i0, 0);
+  assert.equal(mid.i1, 1);
+  assert.ok(Math.abs(mid.blend - 0.5) < 0.0001);
+
+  // End boundary
+  assert.deepEqual(computeSubFrameBlend(1, 11), { i0: 10, i1: 10, blend: 0 });
+
+  // FPS-independent exponential damping parity across 60Hz, 90Hz, and 120Hz (stiffness 16)
+  const sim = (hz: number) => {
+    let p = 0;
+    const steps = Math.round(hz * 0.2);
+    for (let i = 0; i < steps; i++) {
+      p = stepResponsiveScrollProgress(p, 0.5, { dtSec: 1 / hz, responsiveness: 16, epsilon: 0.0001 });
+    }
+    return p;
+  };
+  const p60 = sim(60);
+  const p90 = sim(90);
+  const p120 = sim(120);
+  assert.ok(Math.abs(p60 - p120) < 0.002, `Expected 60Hz/120Hz parity, got ${p60} vs ${p120}`);
+  assert.ok(Math.abs(p90 - p120) < 0.002, `Expected 90Hz/120Hz parity, got ${p90} vs ${p120}`);
+
+  // MovingAverageFrameGuard stays untripped at 120Hz (8.3ms) and 60Hz (14ms), ignores tab pauses (>120ms),
+  // and trips automatically if average frame delta stays above 16ms on weak mobile GPUs
+  const guard = new MovingAverageFrameGuard(16, 0.2, 8);
+  assert.equal(guard.record(500), false); // idle pause ignored
+  for (let i = 0; i < 12; i++) {
+    assert.equal(guard.record(8.33), false);
+  }
+  assert.equal(guard.isTripped(), false);
+
+  const slowGuard = new MovingAverageFrameGuard(16, 0.25, 6);
+  let tripped = false;
+  for (let i = 0; i < 12; i++) {
+    if (slowGuard.record(22)) {
+      tripped = true;
+      break;
+    }
+  }
+  assert.equal(tripped, true);
+  assert.equal(slowGuard.isTripped(), true);
+});
+
 
 
 

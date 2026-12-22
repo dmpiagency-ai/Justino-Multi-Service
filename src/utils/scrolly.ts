@@ -381,7 +381,7 @@ export function stepResponsiveScrollProgress(
 ): number {
   const safeCurrent = clampProgress(current);
   const safeTarget = clampProgress(target);
-  const epsilon = options.epsilon ?? 0.00025;
+  const epsilon = options.epsilon ?? 0.0001;
 
   if (options.reducedMotion) {
     return safeTarget;
@@ -392,10 +392,41 @@ export function stepResponsiveScrollProgress(
     return safeTarget;
   }
 
-  const dt = Math.max(0.004, Math.min(0.05, Number.isFinite(options.dtSec) ? options.dtSec : 1 / 60));
-  const responsiveness = options.responsiveness ?? 22.0;
+  const dt = Math.max(0.002, Math.min(0.05, Number.isFinite(options.dtSec) ? options.dtSec : 1 / 60));
+  const responsiveness = options.responsiveness ?? 16.5;
   const alpha = 1 - Math.exp(-responsiveness * dt);
   return clampProgress(safeCurrent + diff * alpha);
+}
+
+export interface SubFrameBlendIndices {
+  i0: number;
+  i1: number;
+  blend: number;
+}
+
+/**
+ * Pure sub-frame crossfade computation between adjacent sequence frames `i0` and `i1`.
+ * Enables smooth 120Hz micro-blending only in the active crossfade window (0.04 < blend < 0.96)
+ * and snaps cleanly to a single sharp frame outside that band.
+ */
+export function computeSubFrameBlend(
+  localProgress: number,
+  frameCount: number
+): SubFrameBlendIndices {
+  if (frameCount <= 1) {
+    return { i0: 0, i1: 0, blend: 0 };
+  }
+  const exact = clampProgress(localProgress) * (frameCount - 1);
+  const i0 = Math.floor(exact);
+  const i1 = Math.min(i0 + 1, frameCount - 1);
+  const frac = exact - i0;
+  if (i1 === i0 || frac <= 0.04) {
+    return { i0, i1: i0, blend: 0 };
+  }
+  if (frac >= 0.96) {
+    return { i0: i1, i1, blend: 0 };
+  }
+  return { i0, i1, blend: frac };
 }
 
 export interface DirectShowcaseProgress {
@@ -411,26 +442,38 @@ export function computeDirectShowcaseProgress(
   scrollY: number,
   trackTop: number,
   storyDistance: number,
-  curtainDistance: number
+  curtainDistance: number,
+  viewportHeight?: number
 ): DirectShowcaseProgress {
   const safeScrollY = Number.isFinite(scrollY) ? scrollY : 0;
   const safeTop = Number.isFinite(trackTop) ? trackTop : 0;
   const safeStory = Math.max(1, Number.isFinite(storyDistance) ? storyDistance : 1);
   const safeCurtain = Math.max(1, Number.isFinite(curtainDistance) ? curtainDistance : 1);
+  // When mobile URL bar collapses, window.innerHeight can exceed 100svh (curtainDistance).
+  // Use the real editorial top (trackTop + storyDistance + curtainDistance) against live viewportHeight
+  // so curtainProgress begins strictly as the white sheet enters the visible bottom edge.
+  const liveVh =
+    typeof viewportHeight === 'number' && Number.isFinite(viewportHeight) && viewportHeight > 0
+      ? viewportHeight
+      : safeCurtain;
+  const editorialTop = safeTop + safeStory + safeCurtain;
+  const curtainStartY = Math.max(safeTop + 1, editorialTop - liveVh);
+  const effectiveStory = Math.max(1, curtainStartY - safeTop);
+  const effectiveCurtain = Math.max(1, editorialTop - curtainStartY);
 
   const relY = safeScrollY - safeTop;
   if (relY <= 0) {
     return { storyProgress: 0, curtainProgress: 0 };
   }
-  if (relY < safeStory) {
+  if (relY < effectiveStory) {
     return {
-      storyProgress: clampProgress(relY / safeStory),
+      storyProgress: clampProgress(relY / effectiveStory),
       curtainProgress: 0,
     };
   }
   return {
     storyProgress: 1,
-    curtainProgress: clampProgress((relY - safeStory) / safeCurtain),
+    curtainProgress: clampProgress((relY - effectiveStory) / effectiveCurtain),
   };
 }
 

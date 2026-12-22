@@ -1,6 +1,4 @@
 import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import gsap from 'gsap';
-import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import Lenis from 'lenis';
 import { type ChapterId } from './data/chapters';
 import {
@@ -19,9 +17,6 @@ import { ClosingChapter } from './components/ClosingChapter';
 import { VipAccessModal } from './components/VipAccessModal';
 import { IntroLoader } from './components/IntroLoader';
 
-gsap.registerPlugin(ScrollTrigger);
-// Mobile URL-bar show/hide fires resize events constantly; layout uses svh units, so ignore them
-ScrollTrigger.config({ ignoreMobileResize: true });
 
 export default function App() {
   const [activeIndex, setActiveIndex] = useState<number>(0);
@@ -37,6 +32,7 @@ export default function App() {
   );
 
   const lenisRef = useRef<Lenis | null>(null);
+  const wakeLenisRef = useRef<() => void>(() => {});
   const editorialRef = useRef<HTMLDivElement | null>(null);
   const isVipModalOpenRef = useRef<boolean>(isVipModalOpen);
   isVipModalOpenRef.current = isVipModalOpen;
@@ -69,9 +65,6 @@ export default function App() {
         lastW = w;
         lastH = h;
         setViewportWidth(w);
-        if (w >= 1024) {
-          ScrollTrigger.refresh();
-        }
       }, 180);
     };
     window.addEventListener('resize', onResize, { passive: true });
@@ -119,6 +112,15 @@ export default function App() {
     }
 
     let lastWheelAt = 0;
+    let lenisRafId = 0;
+    let idleFrames = 0;
+    const wakeLenis = () => {
+      idleFrames = 0;
+      if (lenisRafId === 0) {
+        lenisRafId = window.requestAnimationFrame(onRaf);
+      }
+    };
+
     const lenis = new Lenis({
       duration: 0.68,
       easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
@@ -144,18 +146,28 @@ export default function App() {
             return false;
           }
         }
+        wakeLenis();
         return true;
       },
     });
     lenisRef.current = lenis;
+    wakeLenisRef.current = wakeLenis;
 
-    lenis.on('scroll', ScrollTrigger.update);
-
-    const onTick = (time: number) => {
-      lenis.raf(time * 1000);
-    };
-    gsap.ticker.add(onTick);
-    gsap.ticker.lagSmoothing(0);
+    function onRaf(time: number) {
+      lenisRafId = 0;
+      lenis.raf(time);
+      const isMoving =
+        Boolean(lenis.isScrolling) ||
+        Math.abs(lenis.velocity) > 0.005 ||
+        Math.abs(lenis.targetScroll - lenis.animatedScroll) > 0.1;
+      if (isMoving) {
+        idleFrames = 0;
+        lenisRafId = window.requestAnimationFrame(onRaf);
+      } else if (idleFrames < 3) {
+        idleFrames += 1;
+        lenisRafId = window.requestAnimationFrame(onRaf);
+      }
+    }
 
     // Coordinate keyboard navigation so Arrow/Page/Space/Home/End never fight Lenis momentum
     const onKeyDown = (e: KeyboardEvent) => {
@@ -198,14 +210,15 @@ export default function App() {
         immediate: reducedMotion,
         force: true,
       });
+      wakeLenis();
     };
 
     window.addEventListener('keydown', onKeyDown);
-    ScrollTrigger.refresh();
 
     return () => {
       window.removeEventListener('keydown', onKeyDown);
-      gsap.ticker.remove(onTick);
+      if (lenisRafId !== 0) window.cancelAnimationFrame(lenisRafId);
+      wakeLenisRef.current = () => {};
       lenis.destroy();
       lenisRef.current = null;
     };
@@ -222,6 +235,7 @@ export default function App() {
 
       if (lenisRef.current && !reducedMotion) {
         lenisRef.current.scrollTo(target, { offset: 0, duration: 0.85 });
+        wakeLenisRef.current();
       } else {
         target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
       }
@@ -239,6 +253,7 @@ export default function App() {
   const handleScrollToStart = useCallback(() => {
     if (lenisRef.current && !reducedMotion) {
       lenisRef.current.scrollTo(0, { duration: 0.9 });
+      wakeLenisRef.current();
     } else {
       window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
     }
