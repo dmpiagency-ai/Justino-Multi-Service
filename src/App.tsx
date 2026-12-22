@@ -12,13 +12,20 @@ import { computeAdaptiveBudget, readBrowserDeviceSignals } from './utils/deviceT
 import { TopBar } from './components/TopBar';
 import { ProgressRail } from './components/ProgressRail';
 import { ContinuousShowcase } from './components/ContinuousShowcase';
+import {
+  MobileHeroShowcase,
+  type MobileHeroShowcaseHandle,
+} from './components/MobileHeroShowcase';
 import { EditorialSections } from './components/EditorialSections';
 import { ClosingChapter } from './components/ClosingChapter';
 import { VipAccessModal } from './components/VipAccessModal';
 import { IntroLoader } from './components/IntroLoader';
+import { useIsDesktop } from './hooks/useIsDesktop';
+import { resolveChapterIndexById } from './utils/mobileShowcase';
 
 
 export default function App() {
+  const isDesktop = useIsDesktop();
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [isEditorialActive, setIsEditorialActive] = useState<boolean>(false);
   const [isVipModalOpen, setIsVipModalOpen] = useState<boolean>(false);
@@ -34,6 +41,7 @@ export default function App() {
   const lenisRef = useRef<Lenis | null>(null);
   const wakeLenisRef = useRef<() => void>(() => {});
   const editorialRef = useRef<HTMLDivElement | null>(null);
+  const mobileShowcaseRef = useRef<MobileHeroShowcaseHandle | null>(null);
   const isVipModalOpenRef = useRef<boolean>(isVipModalOpen);
   isVipModalOpenRef.current = isVipModalOpen;
 
@@ -86,7 +94,7 @@ export default function App() {
     [reducedMotion, viewportWidth]
   );
 
-  const isMobileLayout = viewportWidth < 1024;
+  const isMobileLayout = !isDesktop;
   // Strictly 100% native OS scrolling on touch / coarse-pointer / mobile viewports:
   // Lenis is mounted ONLY on fine-pointer desktop screens and NEVER attaches wheel/touchmove preventDefault on mobile.
   const smoothWheelEnabled =
@@ -230,6 +238,11 @@ export default function App() {
 
   const handleScrollToSection = useCallback(
     (targetId: string) => {
+      if (!isDesktop && targetId === 'smartphones') {
+        window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+        return;
+      }
+
       const target = document.getElementById(targetId);
       if (!target) return;
 
@@ -240,14 +253,37 @@ export default function App() {
         target.scrollIntoView({ behavior: reducedMotion ? 'auto' : 'smooth' });
       }
     },
+    [isDesktop, reducedMotion]
+  );
+
+  const handleSelectMobileCategory = useCallback(
+    (index: number) => {
+      mobileShowcaseRef.current?.selectSlide(index, { instant: true });
+      const heroEl = document.getElementById('inicio');
+      if (heroEl) {
+        heroEl.scrollIntoView({
+          behavior: reducedMotion ? 'auto' : 'smooth',
+          block: 'start',
+        });
+      } else {
+        window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+      }
+    },
     [reducedMotion]
   );
 
   const handleScrollToChapter = useCallback(
     (chapterId: ChapterId) => {
+      if (!isDesktop) {
+        const idx = resolveChapterIndexById(chapterId);
+        if (idx >= 0) {
+          handleSelectMobileCategory(idx);
+          return;
+        }
+      }
       handleScrollToSection(chapterId);
     },
-    [handleScrollToSection]
+    [isDesktop, handleSelectMobileCategory, handleScrollToSection]
   );
 
   const handleScrollToStart = useCallback(() => {
@@ -351,7 +387,7 @@ export default function App() {
       window.removeEventListener('scroll', syncSurface);
       window.removeEventListener('resize', syncSurface);
     };
-  }, []);
+  }, [isDesktop]);
 
   const isOverEditorial = isPastShowcase || activeIndex === 5;
   const hideProgressRail = isOutsideVideoHeroes || activeIndex === 5;
@@ -374,29 +410,42 @@ export default function App() {
         onScrollToStart={handleScrollToStart}
       />
 
-      {/* Fixed Right Vertical Progress Ruler — strictly scoped to video hero chapters (01–05) */}
-      <ProgressRail
-        activeIndex={activeIndex}
-        isEditorialActive={isEditorialActive}
-        isHidden={hideProgressRail}
-        onSelectChapter={handleScrollToChapter}
-      />
-
-      {/* Single Continuous Cinema Showcase (01–05) -> Seamless Editorial Flow -> Conversion Finale (06) */}
-      <main className="w-full max-w-full">
-        <ContinuousShowcase
-          reducedMotion={reducedMotion}
-          budget={adaptiveBudget}
-          hasSmoothWheel={smoothWheelEnabled}
-          vipUrl={vipUrl}
-          onActiveChapterChange={handleBecomeActive}
-          onSelectTarget={handleScrollToSection}
+      {/* Fixed Right Vertical Progress Ruler — strictly desktop video hero chapters (01–05) */}
+      {isDesktop && (
+        <ProgressRail
+          activeIndex={activeIndex}
+          isEditorialActive={isEditorialActive}
+          isHidden={hideProgressRail}
+          onSelectChapter={handleScrollToChapter}
         />
+      )}
 
-        <div ref={editorialRef} className="relative z-20 -mt-[100svh]">
+      {/* Desktop: Continuous Canvas Showcase (01–05) | Mobile/Tablet: 100svh Pocket Swipe Showcase */}
+      <main className="w-full max-w-full">
+        {isDesktop ? (
+          <ContinuousShowcase
+            reducedMotion={reducedMotion}
+            budget={adaptiveBudget}
+            hasSmoothWheel={smoothWheelEnabled}
+            vipUrl={vipUrl}
+            onActiveChapterChange={handleBecomeActive}
+            onSelectTarget={handleScrollToSection}
+          />
+        ) : (
+          <MobileHeroShowcase
+            ref={mobileShowcaseRef}
+            vipUrl={vipUrl}
+            reducedMotion={reducedMotion}
+            onActiveChapterChange={handleBecomeActive}
+            onScrollToSection={handleScrollToSection}
+          />
+        )}
+
+        <div ref={editorialRef} className="relative z-20 -mt-7 lg:-mt-[100svh]">
           <EditorialSections
             enableReveals={adaptiveBudget.enableEditorialReveals}
             onSelectChapter={handleScrollToChapter}
+            onSelectCategory={!isDesktop ? handleSelectMobileCategory : undefined}
           />
         </div>
 

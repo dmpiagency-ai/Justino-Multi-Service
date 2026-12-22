@@ -20,6 +20,7 @@ import { preventTextOrphan } from '../utils/typography';
 interface EditorialSectionsProps {
   enableReveals?: boolean;
   onSelectChapter?: (chapterId: ChapterId) => void;
+  onSelectCategory?: (index: number) => void;
 }
 
 const SECONDARY_PILLAR_ICONS: readonly LucideIcon[] = [Users, MessageCircle];
@@ -97,6 +98,7 @@ const FAQ_BODY_ANCHORS: Record<string, string> = {
 export const EditorialSections = memo(function EditorialSections({
   enableReveals = true,
   onSelectChapter,
+  onSelectCategory,
 }: EditorialSectionsProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const timelineRef = useRef<HTMLOListElement | null>(null);
@@ -116,14 +118,18 @@ export const EditorialSections = memo(function EditorialSections({
   });
 
   const handleSelectCategory = useCallback(
-    (chapterId: ChapterId) => {
+    (chapterId: ChapterId, index: number) => {
+      if (onSelectCategory) {
+        onSelectCategory(index);
+        return;
+      }
       if (onSelectChapter) {
         onSelectChapter(chapterId);
         return;
       }
       document.getElementById(chapterId)?.scrollIntoView({ behavior: 'smooth' });
     },
-    [onSelectChapter]
+    [onSelectCategory, onSelectChapter]
   );
 
   // Eager one-shot IntersectionObserver per section: reveals smoothly right as each section enters
@@ -625,12 +631,12 @@ export const EditorialSections = memo(function EditorialSections({
                 data-testid="categorias-rail"
                 className="no-scrollbar flex gap-2.5 overflow-x-auto snap-x snap-proximity scroll-pl-5 sm:scroll-pl-8 md:scroll-pl-12 lg:scroll-pl-0 px-5 sm:px-8 md:px-12 lg:px-0 py-0.5 [mask-image:linear-gradient(to_right,black_88%,transparent_100%)] lg:[mask-image:none]"
               >
-                {MEDIA_CHAPTERS.map((chapter) => (
+                {MEDIA_CHAPTERS.map((chapter, idx) => (
                   <button
                     key={chapter.id}
                     type="button"
                     data-category-chip={chapter.id}
-                    onClick={() => handleSelectCategory(chapter.id)}
+                    onClick={() => handleSelectCategory(chapter.id, idx)}
                     className="group whitespace-nowrap shrink-0 snap-start min-h-[44px] px-4 py-2.5 rounded-full border border-[#0D0E10]/12 bg-white text-[#0D0E10] inline-flex items-center gap-2 cursor-pointer focus-ink transition-colors duration-150 hover:border-[#0D0E10]/30 active:bg-[#0D0E10] active:text-[#F8F8F6] active:border-[#0D0E10] active:scale-[0.98]"
                   >
                     <span className="text-[11px] font-normal tabular-nums text-[#525660] group-active:text-[#A1A6B3] transition-colors antialiased">

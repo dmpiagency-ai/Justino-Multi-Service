@@ -27,6 +27,7 @@ export interface MediaChapterConfig {
   manifestPath: string;
   framesPath: string;
   fallbackVideoPath: string;
+  mobileVideoUrl?: string;
   posterPath: string;
   ambientHue: 'neutral' | 'cobalt' | 'ice' | 'amber' | 'warm';
   trackHeightVh: number;
@@ -102,6 +103,8 @@ export const MEDIA_CHAPTERS: MediaChapterConfig[] = [
     manifestPath: '/frames/smartphones/manifest.json',
     framesPath: '/frames/smartphones',
     fallbackVideoPath: '/videos/smartphones.mp4',
+    mobileVideoUrl:
+      'https://res.cloudinary.com/dwlfwnbt0/video/upload/c_limit,w_720,q_auto:good,vc_h264,ac_none/v1797961251/celulares-mao_qj3kzh.mp4',
     posterPath: '/src/assets/images/universe_celulares_1797608771677.jpg',
     ambientHue: 'neutral',
     trackHeightVh: 175,
@@ -121,6 +124,8 @@ export const MEDIA_CHAPTERS: MediaChapterConfig[] = [
     manifestPath: '/frames/viaturas/manifest.json',
     framesPath: '/frames/viaturas',
     fallbackVideoPath: '/videos/viaturas.mp4',
+    mobileVideoUrl:
+      'https://res.cloudinary.com/dwlfwnbt0/video/upload/c_limit,w_720,q_auto:good,vc_h264,ac_none/v1797961253/carro_v2_w6xmdd.mp4',
     posterPath: '/src/assets/images/universe_carros_1797608771466.jpg',
     ambientHue: 'cobalt',
     trackHeightVh: 165,
@@ -140,6 +145,8 @@ export const MEDIA_CHAPTERS: MediaChapterConfig[] = [
     manifestPath: '/frames/gaming/manifest.json',
     framesPath: '/frames/gaming',
     fallbackVideoPath: '/videos/gaming.mp4',
+    mobileVideoUrl:
+      'https://res.cloudinary.com/dwlfwnbt0/video/upload/c_limit,w_720,q_auto:good,vc_h264,ac_none/v1797961247/PlayStation_5_hartconsloe_a_mkdjql.mp4',
     posterPath: '/src/assets/images/chapter_gaming_studio_1797774518610.jpg',
     ambientHue: 'ice',
     trackHeightVh: 165,
@@ -159,6 +166,8 @@ export const MEDIA_CHAPTERS: MediaChapterConfig[] = [
     manifestPath: '/frames/casa-tech/manifest.json',
     framesPath: '/frames/casa-tech',
     fallbackVideoPath: '/videos/casa-tech.mp4',
+    mobileVideoUrl:
+      'https://res.cloudinary.com/dwlfwnbt0/video/upload/c_limit,w_720,q_auto:good,vc_h264,ac_none/v1797961258/Laptop_opening_camera_dolly_out_5e2f1a6f_t0-4.6_ip6wke.mp4',
     posterPath: '/src/assets/images/universe_tech_1797608774324.jpg',
     ambientHue: 'amber',
     trackHeightVh: 165,
@@ -178,6 +187,8 @@ export const MEDIA_CHAPTERS: MediaChapterConfig[] = [
     manifestPath: '/frames/imoveis/manifest.json',
     framesPath: '/frames/imoveis',
     fallbackVideoPath: '/videos/imoveis.mp4',
+    mobileVideoUrl:
+      'https://res.cloudinary.com/dwlfwnbt0/video/upload/c_limit,w_720,q_auto:good,vc_h264,ac_none/v1797961247/casa_bguhrz.mp4',
     posterPath: '/src/assets/images/universe_casas_1797608772224.jpg',
     ambientHue: 'warm',
     trackHeightVh: 165,

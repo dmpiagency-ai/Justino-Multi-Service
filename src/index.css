@@ -821,7 +821,50 @@
   }
 }
 
+/* Mobile Pocket Showcase: lightweight compositor-only Ken Burns & story progress bar */
+@keyframes mobileKenBurns {
+  0% {
+    transform: translate3d(0, 0, 0) scale(1);
+  }
+  100% {
+    transform: translate3d(-1.5%, -1%, 0) scale(1.06);
+  }
+}
+
+.mobile-ken-burns {
+  animation: mobileKenBurns 9s ease-out alternate infinite;
+  animation-play-state: paused;
+  will-change: transform;
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+}
+
+.mobile-ken-burns[data-ken-burns-playing="true"] {
+  animation-play-state: running;
+}
+
+@keyframes mobileStoryFill {
+  from {
+    transform: scaleX(0);
+  }
+  to {
+    transform: scaleX(1);
+  }
+}
+
+.mobile-story-progress {
+  transform-origin: left center;
+  animation: mobileStoryFill 5.5s linear forwards;
+  will-change: transform;
+}
+
 @media (prefers-reduced-motion: reduce) {
+  .mobile-ken-burns,
+  .mobile-story-progress {
+    animation: none !important;
+    transform: none !important;
+  }
+
   .ed-section .ed-title-in,
   .ed-section .ed-text-in,
   .ed-section .ed-card-in,
