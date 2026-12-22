@@ -1,4 +1,4 @@
-import { useEffect, useRef, useState } from 'react';
+import { useEffect, useMemo, useRef, useState } from 'react';
 
 export interface ScrubHeroVideoProps {
   videoSrc: string;
@@ -10,6 +10,7 @@ export interface ScrubHeroVideoProps {
   saveData?: boolean;
   onProgressChange?: (progress: number) => void;
   onStatusChange?: (status: 'loading' | 'active' | 'fallback') => void;
+  onDiagChange?: (line1: string, line2: string, line3: string) => void;
 }
 
 const MIN_SEEK_DELTA_SEC = 1 / 48; // half a 24fps frame
@@ -17,16 +18,16 @@ const SEEK_WATCHDOG_MS = 220;
 const FALLBACK_DURATION_SEC = 4;
 
 /**
- * Mobile-hardened finger- & scroll-controlled video cutscene stage for Cena 1 (01 · Smartphones).
- * - Uses 720×1280 Main@L3.1 GOP-2 MP4 (`-g 2 -bf 0 -crf 23 +faststart`) for crisp quality & fast seeks.
- * - Loads into an explicit `video/mp4` Blob URL (avoiding iOS Safari empty-MIME blob stalls) with
- *   automatic fallback to direct HTTP Range (`206`) streaming if Blob fetch fails or exceeds budget.
- * - Silently unlocks the mobile hardware decoder (`play()` -> `pause()`) on load and first gesture.
- * - Handles real touch events with axis locking:
- *   - Vertical drag: zero `preventDefault()`, scrolls natively to "Quem somos" while gently scrubbing.
- *   - Horizontal drag: isolates gesture from the outer `snap-x` rail so iOS Safari & Android Chrome
- *     scrub the real cutscene smoothly frame-by-frame with light inertia.
- * - Zero React re-renders per frame; zero autoplay loop.
+ * Mobile-hardened finger-controlled video stage for Cena 1 (01 · Smartphones).
+ * - Uses direct HTTP `/videos/01-smartphones-scrub.mp4` (`206 Partial Content` + `Accept-Ranges: bytes`)
+ *   by default; `?blob=1` opts into Blob mode strictly for testing.
+ * - Uses native `touchstart` / `touchmove` (`{ passive: false }`) / `touchend` / `touchcancel`
+ *   so horizontal drags (`axis = 'x'`) stop both vertical scroll and outer `snap-x` carousel,
+ *   while vertical drags (`axis = 'y'`) pass straight through to "Quem somos".
+ * - Synchronously primes (`play()` -> `pause()`) inside the first user gesture for iOS/Android decoders.
+ * - Shows `<video>` immediately once `readyState >= 1` (`loadedmetadata` / `loadeddata`).
+ * - Never resets `currentTime` to `0` on release/cancel.
+ * - `saveData` and `prefers-reduced-motion` do NOT disable manual drag (logged in diagnostic badge).
  */
 export function ScrubHeroVideo({
   videoSrc,
@@ -38,18 +39,29 @@ export function ScrubHeroVideo({
   saveData = false,
   onProgressChange,
   onStatusChange,
+  onDiagChange,
 }: ScrubHeroVideoProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
   const videoRef = useRef<HTMLVideoElement | null>(null);
 
+  const useBlobMode = useMemo(() => {
+    if (typeof window === 'undefined') return false;
+    return new URLSearchParams(window.location.search).get('blob') === '1';
+  }, []);
+
   const [status, setStatus] = useState<'loading' | 'active' | 'fallback'>('loading');
-  const [sourceKind, setSourceKind] = useState<'blob' | 'direct' | 'fallback'>('fallback');
   const [imageFailed, setImageFailed] = useState(false);
 
   const onProgressChangeRef = useRef(onProgressChange);
   onProgressChangeRef.current = onProgressChange;
   const onStatusChangeRef = useRef(onStatusChange);
   onStatusChangeRef.current = onStatusChange;
+  const onDiagChangeRef = useRef(onDiagChange);
+  onDiagChangeRef.current = onDiagChange;
+  const reducedMotionRef = useRef(reducedMotion);
+  reducedMotionRef.current = reducedMotion;
+  const saveDataRef = useRef(saveData);
+  saveDataRef.current = saveData;
 
   const updateStatus = (next: 'loading' | 'active' | 'fallback') => {
     setStatus(next);
@@ -59,61 +71,30 @@ export function ScrubHeroVideo({
   useEffect(() => {
     const container = containerRef.current;
     const video = videoRef.current;
-
-    if (reducedMotion || saveData) {
-      setSourceKind('fallback');
-      updateStatus('fallback');
-      return;
-    }
-
     if (!container || !video) return;
 
     let disposed = false;
     let objectUrl: string | null = null;
-    let abortController: AbortController | null = new AbortController();
-    let rafId = 0;
-    let isInView = true;
-    let isTabHidden = typeof document !== 'undefined' ? document.hidden : false;
-    let isVideoReady = false;
-    let isMediaAttached = false;
-    let isUsingBlob = false;
-    let isRevealed = false;
-    let isDecoderUnlocked = false;
-    let unlockInFlight = false;
+    let abortController: AbortController | null = null;
     let durationSec = FALLBACK_DURATION_SEC;
-
-    // Scrubbing physics state (imperative — zero setState per frame)
-    let targetProgress = 0;
-    let currentProgress = 0;
-    let velocity = 0;
-    let hasManualHorizontalScrub = false;
-    let activeInputMode: 'idle' | 'scroll' | 'drag' = 'idle';
-
-    // Pointer / touch tracking
-    let isDragging = false;
-    let activePointerId: number | null = null;
-    let touchId: number | null = null;
-    let touchAxis: 'none' | 'x' | 'y' = 'none';
-    let dragStartX = 0;
-    let dragStartY = 0;
-    let dragOriginProgress = 0;
-    let lastMoveX = 0;
-    let lastMoveTime = 0;
-
-    // Seek scheduling & watchdog
-    let lastTickTime = performance.now();
+    let isRevealed = false;
+    let primed = false;
+    let pendingSeekTime: number | null = null;
     let lastAppliedTime = -1;
     let lastSeekIssuedAt = 0;
-    let pendingSeekTime: number | null = null;
 
-    const writeTelemetry = (progress: number, timeSec: number, dragging: boolean) => {
-      container.dataset.scrubProgress = progress.toFixed(3);
-      container.dataset.scrubTime = timeSec.toFixed(3);
-      container.dataset.scrubDragging = dragging ? 'true' : 'false';
-      container.dataset.scrubUnlocked = isDecoderUnlocked ? 'true' : 'false';
-      container.dataset.scrubInput = activeInputMode;
-      onProgressChangeRef.current?.(progress);
-    };
+    // Touch / pointer gesture state
+    let touchId: number | null = null;
+    let axis: '-' | 'x' | 'y' = '-';
+    let startX = 0;
+    let startY = 0;
+    let startTime = 0;
+    let lastDx = 0;
+    let cancels = 0;
+    let mouseDragging = false;
+    let activePointerId: number | null = null;
+
+    const srcTag = useBlobMode ? 'blob' : 'http';
 
     const resolveSafeDuration = () => {
       const raw = video.duration;
@@ -122,211 +103,176 @@ export function ScrubHeroVideo({
       } else {
         durationSec = FALLBACK_DURATION_SEC;
       }
-      container.dataset.scrubDuration = durationSec.toFixed(3);
       return durationSec;
     };
 
-    const clampSeekTime = (progress: number) => {
+    const clampTime = (t: number) => {
       const dur = resolveSafeDuration();
       const maxT = Math.max(0.001, dur - 0.02);
-      const minT = 0.001;
-      return minT + Math.max(0, Math.min(1, progress)) * (maxT - minT);
+      return Math.max(0.001, Math.min(maxT, t));
     };
 
-    const revealVideoOncePainted = () => {
+    const emitTelemetry = () => {
+      const dur = resolveSafeDuration();
+      const cur = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      const errCode = video.error ? String(video.error.code) : 'ok';
+      const rs = video.readyState;
+      const seekFlag = video.seeking ? '1' : '0';
+      const primedFlag = primed ? '1' : '0';
+      const sdFlag = saveDataRef.current ? '1' : '0';
+      const rmFlag = reducedMotionRef.current ? '1' : '0';
+
+      container.dataset.scrubSource = srcTag;
+      container.dataset.scrubReadyState = String(rs);
+      container.dataset.scrubError = errCode;
+      container.dataset.scrubTime = cur.toFixed(3);
+      container.dataset.scrubDuration = dur.toFixed(3);
+      container.dataset.scrubSeeking = seekFlag;
+      container.dataset.scrubPrimed = primedFlag;
+      container.dataset.scrubAxis = axis;
+      container.dataset.scrubDx = String(Math.round(lastDx));
+      container.dataset.scrubCancels = String(cancels);
+      container.dataset.scrubProgress = (dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0).toFixed(3);
+
+      onProgressChangeRef.current?.(dur > 0 ? Math.max(0, Math.min(1, cur / dur)) : 0);
+      onDiagChangeRef.current?.(
+        `src:${srcTag} rs:${rs} err:${errCode} sd:${sdFlag} rm:${rmFlag}`,
+        `t:${cur.toFixed(2)}/${dur.toFixed(2)} seek:${seekFlag}`,
+        `primed:${primedFlag} axis:${axis} dx:${Math.round(lastDx)}px cancels:${cancels}`
+      );
+    };
+
+    const revealIfReady = () => {
       if (disposed || isRevealed) return;
-      isRevealed = true;
-      updateStatus('active');
+      if (video.readyState >= 1) {
+        isRevealed = true;
+        updateStatus('active');
+      }
     };
 
-    const issueSeek = (timeSec: number, force = false) => {
-      if (!isVideoReady || video.readyState < 1) {
-        pendingSeekTime = timeSec;
+    const applySeek = (targetTime: number, force = false) => {
+      const clamped = clampTime(targetTime);
+      if (video.readyState < 1) {
+        pendingSeekTime = clamped;
+        emitTelemetry();
         return;
       }
 
       const now = performance.now();
-      // Guard against Android/iOS decoders leaving `seeking` true after a dropped event
       if (video.seeking && now - lastSeekIssuedAt < SEEK_WATCHDOG_MS) {
-        pendingSeekTime = timeSec;
+        pendingSeekTime = clamped;
+        emitTelemetry();
         return;
       }
 
-      if (!force && lastAppliedTime >= 0 && Math.abs(timeSec - lastAppliedTime) < MIN_SEEK_DELTA_SEC) {
+      if (!force && lastAppliedTime >= 0 && Math.abs(clamped - lastAppliedTime) < MIN_SEEK_DELTA_SEC) {
+        emitTelemetry();
         return;
       }
 
       pendingSeekTime = null;
-      lastAppliedTime = timeSec;
+      lastAppliedTime = clamped;
       lastSeekIssuedAt = now;
       try {
-        video.currentTime = timeSec;
+        video.currentTime = clamped;
       } catch {
         // Ignore transient seek errors if media is tearing down
       }
+      emitTelemetry();
     };
 
     /**
-     * Silently primes the mobile hardware video decoder (critical on iOS Safari & some Android WebViews)
-     * so subsequent `video.currentTime = X` seeks immediately decode and paint frames.
+     * Synchronous mobile decoder unlock inside the very first user gesture.
+     * Plays silently then pauses immediately and applies any queued seek time.
      */
-    const unlockMobileDecoder = () => {
-      if (disposed || isDecoderUnlocked || unlockInFlight || !isMediaAttached) return;
-      unlockInFlight = true;
+    const primeInGesture = () => {
+      if (primed || disposed) return;
       video.muted = true;
       video.defaultMuted = true;
       video.playsInline = true;
+      video.setAttribute('webkit-playsinline', 'true');
       const p = video.play();
       if (p && typeof p.then === 'function') {
         p.then(() => {
-          unlockInFlight = false;
           if (disposed) return;
-          isDecoderUnlocked = true;
+          primed = true;
           video.pause();
-          container.dataset.scrubUnlocked = 'true';
-          const desired = clampSeekTime(currentProgress);
-          issueSeek(desired, true);
-          revealVideoOncePainted();
+          if (pendingSeekTime !== null) {
+            const next = pendingSeekTime;
+            pendingSeekTime = null;
+            applySeek(next, true);
+          } else {
+            emitTelemetry();
+          }
         }).catch(() => {
-          unlockInFlight = false;
-          // Will retry automatically on first user gesture
+          emitTelemetry();
         });
       } else {
-        unlockInFlight = false;
-        isDecoderUnlocked = true;
+        primed = true;
         video.pause();
-        container.dataset.scrubUnlocked = 'true';
+        emitTelemetry();
       }
-    };
-
-    const stopLoop = () => {
-      if (rafId !== 0) {
-        window.cancelAnimationFrame(rafId);
-        rafId = 0;
-      }
-    };
-
-    const tick = (now: number) => {
-      rafId = 0;
-      if (disposed || !isInView || isTabHidden) return;
-
-      const dt = Math.min(0.05, Math.max(0.001, (now - lastTickTime) / 1000));
-      lastTickTime = now;
-
-      if (!isDragging && Math.abs(velocity) > 0.001) {
-        targetProgress = Math.max(0, Math.min(1, targetProgress + velocity * dt));
-        velocity *= Math.pow(0.04, dt);
-        if (targetProgress <= 0 || targetProgress >= 1 || Math.abs(velocity) <= 0.002) {
-          velocity = 0;
-        }
-      }
-
-      const followRate = isDragging ? 28 : 16;
-      const blend = 1 - Math.exp(-followRate * dt);
-      currentProgress += (targetProgress - currentProgress) * blend;
-
-      if (Math.abs(targetProgress - currentProgress) < 0.0005 && velocity === 0) {
-        currentProgress = targetProgress;
-      }
-
-      const desiredTime = clampSeekTime(currentProgress);
-      writeTelemetry(currentProgress, desiredTime, isDragging);
-      issueSeek(desiredTime);
-
-      const keepRunning =
-        isDragging ||
-        Math.abs(velocity) > 0.001 ||
-        Math.abs(targetProgress - currentProgress) > 0.0005;
-
-      if (keepRunning) {
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-
-    const wakeLoop = () => {
-      if (disposed || !isInView || isTabHidden) return;
-      if (rafId === 0) {
-        lastTickTime = performance.now();
-        rafId = window.requestAnimationFrame(tick);
-      }
-    };
-
-    const applyDirectStreamFallback = () => {
-      if (disposed || !isUsingBlob) return;
-      isUsingBlob = false;
-      isVideoReady = false;
-      isMediaAttached = true;
-      setSourceKind('direct');
-      if (objectUrl) {
-        URL.revokeObjectURL(objectUrl);
-        objectUrl = null;
-      }
-      video.muted = true;
-      video.defaultMuted = true;
-      video.setAttribute('webkit-playsinline', 'true');
-      video.src = videoSrc;
-      video.load();
     };
 
     const onLoadedMetadata = () => {
       if (disposed) return;
       resolveSafeDuration();
       video.pause();
+      revealIfReady();
+      if (pendingSeekTime !== null) {
+        const next = pendingSeekTime;
+        pendingSeekTime = null;
+        applySeek(next, true);
+      } else {
+        emitTelemetry();
+      }
     };
 
     const onLoadedData = () => {
-      if (disposed || !isMediaAttached) return;
-      isVideoReady = true;
+      if (disposed) return;
       video.pause();
-      unlockMobileDecoder();
-      const targetTime = pendingSeekTime ?? clampSeekTime(currentProgress);
-      issueSeek(targetTime, true);
-      if (!isRevealed && Math.abs(video.currentTime - targetTime) < 0.05) {
-        revealVideoOncePainted();
-      }
+      revealIfReady();
+      emitTelemetry();
     };
 
     const onSeeked = () => {
       if (disposed) return;
-      revealVideoOncePainted();
       if (pendingSeekTime !== null) {
         const next = pendingSeekTime;
         pendingSeekTime = null;
         if (Math.abs(next - video.currentTime) >= MIN_SEEK_DELTA_SEC) {
-          lastAppliedTime = next;
-          lastSeekIssuedAt = performance.now();
-          try {
-            video.currentTime = next;
-          } catch {
-            // Ignore seek failure during teardown
-          }
+          applySeek(next, true);
+          return;
         }
       }
+      emitTelemetry();
     };
 
-    const onVideoError = () => {
-      if (disposed || !isMediaAttached) return;
-      if (isUsingBlob) {
-        applyDirectStreamFallback();
-        return;
-      }
-      setSourceKind('fallback');
+    const onSeeking = () => {
+      if (disposed) return;
+      emitTelemetry();
+    };
+
+    const onError = () => {
+      if (disposed) return;
       updateStatus('fallback');
+      emitTelemetry();
     };
 
-    // --- Touch events (real iOS Safari & Android Chrome inside outer snap-x rail) ---
+    // --- Native Touch Listeners (passive: false ONLY on touchmove) ---
     const onTouchStart = (e: TouchEvent) => {
       if (e.touches.length !== 1) return;
       const t = e.touches[0];
       touchId = t.identifier;
-      touchAxis = 'none';
-      dragStartX = t.clientX;
-      dragStartY = t.clientY;
-      dragOriginProgress = targetProgress;
-      lastMoveX = t.clientX;
-      lastMoveTime = performance.now();
-      velocity = 0;
-      unlockMobileDecoder();
+      startX = t.clientX;
+      startY = t.clientY;
+      startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      axis = '-';
+      lastDx = 0;
+
+      // Synchronous unlock inside the first user gesture
+      primeInGesture();
+      emitTelemetry();
     };
 
     const onTouchMove = (e: TouchEvent) => {
@@ -340,47 +286,41 @@ export function ScrubHeroVideo({
       }
       if (!t) return;
 
-      const dx = t.clientX - dragStartX;
-      const dy = t.clientY - dragStartY;
+      const dx = t.clientX - startX;
+      const dy = t.clientY - startY;
+      lastDx = dx;
 
-      if (touchAxis === 'none') {
-        if (Math.hypot(dx, dy) < 6) return;
-        if (Math.abs(dy) > Math.abs(dx)) {
-          // Pure vertical scroll: never preventDefault, let page scroll natively to "Quem somos"
-          touchAxis = 'y';
+      if (axis === '-') {
+        if (Math.abs(dx) > 5 && Math.abs(dx) > Math.abs(dy) * 0.9) {
+          axis = 'x';
+        } else if (Math.abs(dy) > 10 && Math.abs(dy) > Math.abs(dx) * 1.3) {
+          axis = 'y';
+        } else {
+          emitTelemetry();
           return;
         }
-        touchAxis = 'x';
-        hasManualHorizontalScrub = true;
-        activeInputMode = 'drag';
-        isDragging = true;
       }
 
-      if (touchAxis !== 'x') return;
+      if (axis === 'y') {
+        // Vertical scroll: never preventDefault — let user scroll straight to Quem somos
+        emitTelemetry();
+        return;
+      }
 
-      // Isolate horizontal cutscene scrub from outer snap-x carousel
-      e.stopPropagation();
+      // axis === 'x': block BOTH vertical page scroll AND outer horizontal snap carousel
       if (e.cancelable) {
         e.preventDefault();
       }
+      e.stopPropagation();
 
       const rect = container.getBoundingClientRect();
-      const span = Math.max(180, rect.width * 0.65);
-      const nextTarget = Math.max(0, Math.min(1, dragOriginProgress + dx / span));
-
-      const now = performance.now();
-      const dtSec = Math.max(0.008, (now - lastMoveTime) / 1000);
-      const instantVelocity = (t.clientX - lastMoveX) / span / dtSec;
-      velocity = Math.max(-2.4, Math.min(2.4, velocity * 0.45 + instantVelocity * 0.55));
-
-      lastMoveX = t.clientX;
-      lastMoveTime = now;
-      targetProgress = nextTarget;
-      writeTelemetry(currentProgress, clampSeekTime(currentProgress), true);
-      wakeLoop();
+      const width = Math.max(180, rect.width);
+      const dur = resolveSafeDuration();
+      const targetTime = startTime + (dx / width) * dur;
+      applySeek(targetTime);
     };
 
-    const onTouchEndOrCancel = (e: TouchEvent) => {
+    const onTouchEnd = (e: TouchEvent) => {
       if (touchId === null) return;
       let stillDown = false;
       for (let i = 0; i < e.touches.length; i++) {
@@ -390,71 +330,54 @@ export function ScrubHeroVideo({
         }
       }
       if (stillDown) return;
-
-      const wasScrubbingX = touchAxis === 'x';
+      // Never reset currentTime to 0 — keep exact frame where finger stopped
       touchId = null;
-      touchAxis = 'none';
-
-      if (wasScrubbingX) {
-        isDragging = false;
-        if (performance.now() - lastMoveTime > 90) {
-          velocity = 0;
-        }
-        writeTelemetry(currentProgress, clampSeekTime(currentProgress), false);
-        wakeLoop();
-      }
+      axis = '-';
+      emitTelemetry();
     };
 
-    // --- Mouse pointer events (desktop narrow preview & stylus) ---
-    const onPointerDown = (e: PointerEvent) => {
-      if (e.pointerType === 'touch') return; // handled by touch events above
-      if (e.button !== 0) return;
-      unlockMobileDecoder();
-      isDragging = true;
-      hasManualHorizontalScrub = true;
-      activeInputMode = 'drag';
-      activePointerId = e.pointerId;
-      dragStartX = e.clientX;
-      dragOriginProgress = targetProgress;
-      lastMoveX = e.clientX;
-      lastMoveTime = performance.now();
-      velocity = 0;
+    const onTouchCancel = () => {
+      cancels += 1;
+      touchId = null;
+      axis = '-';
+      emitTelemetry();
+    };
 
+    // --- Mouse pointer support (desktop narrow preview testing) ---
+    const onPointerDown = (e: PointerEvent) => {
+      if (e.pointerType === 'touch' || e.button !== 0) return;
+      primeInGesture();
+      mouseDragging = true;
+      activePointerId = e.pointerId;
+      startX = e.clientX;
+      startY = e.clientY;
+      startTime = Number.isFinite(video.currentTime) ? video.currentTime : 0;
+      axis = 'x';
+      lastDx = 0;
       try {
         container.setPointerCapture(e.pointerId);
       } catch {
-        // Ignore if capture unsupported
+        // Ignore unsupported capture
       }
-      writeTelemetry(currentProgress, clampSeekTime(currentProgress), true);
-      wakeLoop();
+      emitTelemetry();
     };
 
     const onPointerMove = (e: PointerEvent) => {
-      if (e.pointerType === 'touch' || !isDragging || activePointerId !== e.pointerId) return;
+      if (e.pointerType === 'touch' || !mouseDragging || activePointerId !== e.pointerId) return;
+      const dx = e.clientX - startX;
+      lastDx = dx;
       const rect = container.getBoundingClientRect();
-      const span = Math.max(180, rect.width * 0.65);
-      const nextTarget = Math.max(0, Math.min(1, dragOriginProgress + (e.clientX - dragStartX) / span));
-
-      const now = performance.now();
-      const dtSec = Math.max(0.008, (now - lastMoveTime) / 1000);
-      const instantVelocity = (e.clientX - lastMoveX) / span / dtSec;
-      velocity = Math.max(-2.4, Math.min(2.4, velocity * 0.45 + instantVelocity * 0.55));
-
-      lastMoveX = e.clientX;
-      lastMoveTime = now;
-      targetProgress = nextTarget;
-      wakeLoop();
+      const width = Math.max(180, rect.width);
+      const dur = resolveSafeDuration();
+      const targetTime = startTime + (dx / width) * dur;
+      applySeek(targetTime);
     };
 
-    const endPointerDrag = (e: PointerEvent) => {
+    const onPointerEnd = (e: PointerEvent) => {
       if (e.pointerType === 'touch' || activePointerId !== e.pointerId) return;
-      isDragging = false;
+      mouseDragging = false;
       activePointerId = null;
-
-      if (performance.now() - lastMoveTime > 90) {
-        velocity = 0;
-      }
-
+      axis = '-';
       try {
         if (container.hasPointerCapture(e.pointerId)) {
           container.releasePointerCapture(e.pointerId);
@@ -462,121 +385,91 @@ export function ScrubHeroVideo({
       } catch {
         // Ignore already released capture
       }
-      writeTelemetry(currentProgress, clampSeekTime(currentProgress), false);
-      wakeLoop();
+      emitTelemetry();
     };
 
-    // --- Passive vertical scroll scrub (before user drags horizontally) ---
-    const onWindowScroll = () => {
-      if (hasManualHorizontalScrub || isDragging) return;
-      const vh = window.innerHeight || 844;
-      const scrollProgress = Math.max(0, Math.min(1, window.scrollY / (vh * 0.72)));
-      if (scrollProgress > 0.002) {
-        activeInputMode = 'scroll';
-      } else if (activeInputMode === 'scroll') {
-        activeInputMode = 'idle';
-      }
-      targetProgress = scrollProgress;
-      velocity = 0;
-      wakeLoop();
-    };
-
-    const onVisibilityChange = () => {
-      isTabHidden = document.hidden;
-      if (isTabHidden) {
-        stopLoop();
-      } else {
-        wakeLoop();
-      }
-    };
-
-    const intersectionObserver =
-      typeof IntersectionObserver !== 'undefined'
-        ? new IntersectionObserver(
-            ([entry]) => {
-              isInView = Boolean(entry?.isIntersecting);
-              if (isInView) {
-                wakeLoop();
-              } else {
-                stopLoop();
-              }
-            },
-            { threshold: 0.05 }
-          )
-        : null;
-    intersectionObserver?.observe(container);
-
+    // Configure video element directly for instant mobile playback/seek readiness
+    video.muted = true;
+    video.defaultMuted = true;
+    video.playsInline = true;
+    video.loop = false;
+    video.autoplay = false;
     video.setAttribute('webkit-playsinline', 'true');
+    video.setAttribute('playsinline', '');
+    video.setAttribute('preload', 'auto');
+
     video.addEventListener('loadedmetadata', onLoadedMetadata);
     video.addEventListener('loadeddata', onLoadedData);
+    video.addEventListener('seeking', onSeeking);
     video.addEventListener('seeked', onSeeked);
-    video.addEventListener('error', onVideoError);
+    video.addEventListener('error', onError);
+
     container.addEventListener('touchstart', onTouchStart, { passive: true });
     container.addEventListener('touchmove', onTouchMove, { passive: false });
-    container.addEventListener('touchend', onTouchEndOrCancel, { passive: true });
-    container.addEventListener('touchcancel', onTouchEndOrCancel, { passive: true });
+    container.addEventListener('touchend', onTouchEnd, { passive: true });
+    container.addEventListener('touchcancel', onTouchCancel, { passive: true });
     container.addEventListener('pointerdown', onPointerDown);
     container.addEventListener('pointermove', onPointerMove);
-    container.addEventListener('pointerup', endPointerDrag);
-    container.addEventListener('pointercancel', endPointerDrag);
-    window.addEventListener('scroll', onWindowScroll, { passive: true });
-    document.addEventListener('visibilitychange', onVisibilityChange);
+    container.addEventListener('pointerup', onPointerEnd);
+    container.addEventListener('pointercancel', onPointerEnd);
 
-    writeTelemetry(0, 0.001, false);
     setStatus('loading');
-    onWindowScroll();
+    emitTelemetry();
 
-    // Fetch once into an explicit `video/mp4` Blob URL for zero-latency RAM seeks,
-    // with seamless fallback to direct HTTP 206 Range streaming if Blob fetch fails.
-    fetch(videoSrc, { signal: abortController.signal })
-      .then((res) => {
-        if (!res.ok) {
-          throw new Error(`HTTP ${res.status} loading scrub MP4`);
-        }
-        return res.arrayBuffer();
-      })
-      .then((buf) => {
-        if (disposed) return;
-        const mp4Blob = new Blob([buf], { type: 'video/mp4' });
-        objectUrl = URL.createObjectURL(mp4Blob);
-        isUsingBlob = true;
-        isMediaAttached = true;
-        setSourceKind('blob');
-        video.muted = true;
-        video.defaultMuted = true;
-        video.setAttribute('webkit-playsinline', 'true');
-        video.src = objectUrl;
-        video.load();
-      })
-      .catch((err) => {
-        if (disposed || (err instanceof DOMException && err.name === 'AbortError')) {
-          return;
-        }
-        // Fallback directly to HTTP Range streaming (206 Accept-Ranges: bytes)
-        isUsingBlob = true;
-        applyDirectStreamFallback();
-      });
+    if (useBlobMode) {
+      abortController = new AbortController();
+      fetch(videoSrc, { signal: abortController.signal })
+        .then((res) => {
+          if (!res.ok) throw new Error(`HTTP ${res.status}`);
+          return res.arrayBuffer();
+        })
+        .then((buf) => {
+          if (disposed) return;
+          const blob = new Blob([buf], { type: 'video/mp4' });
+          objectUrl = URL.createObjectURL(blob);
+          video.src = objectUrl;
+          video.load();
+          emitTelemetry();
+        })
+        .catch((err) => {
+          if (disposed || (err instanceof DOMException && err.name === 'AbortError')) return;
+          updateStatus('fallback');
+          emitTelemetry();
+        });
+    } else {
+      // Default: direct HTTP with Accept-Ranges: bytes / 206 Partial Content
+      video.src = videoSrc;
+      video.load();
+      emitTelemetry();
+    }
+
+    // Periodic lightweight sync while loaded so badge updates if browser updates error/readyState
+    const diagTimer = window.setInterval(() => {
+      if (disposed) return;
+      if (video.readyState >= 1 && !isRevealed) {
+        revealIfReady();
+      }
+      emitTelemetry();
+    }, 350);
 
     return () => {
       disposed = true;
-      stopLoop();
+      window.clearInterval(diagTimer);
       abortController?.abort();
       abortController = null;
-      intersectionObserver?.disconnect();
       video.removeEventListener('loadedmetadata', onLoadedMetadata);
       video.removeEventListener('loadeddata', onLoadedData);
+      video.removeEventListener('seeking', onSeeking);
       video.removeEventListener('seeked', onSeeked);
-      video.removeEventListener('error', onVideoError);
+      video.removeEventListener('error', onError);
       container.removeEventListener('touchstart', onTouchStart);
       container.removeEventListener('touchmove', onTouchMove);
-      container.removeEventListener('touchend', onTouchEndOrCancel);
-      container.removeEventListener('touchcancel', onTouchEndOrCancel);
+      container.removeEventListener('touchend', onTouchEnd);
+      container.removeEventListener('touchcancel', onTouchCancel);
       container.removeEventListener('pointerdown', onPointerDown);
       container.removeEventListener('pointermove', onPointerMove);
-      container.removeEventListener('pointerup', endPointerDrag);
-      container.removeEventListener('pointercancel', endPointerDrag);
-      window.removeEventListener('scroll', onWindowScroll);
-      document.removeEventListener('visibilitychange', onVisibilityChange);
+      container.removeEventListener('pointerup', onPointerEnd);
+      container.removeEventListener('pointercancel', onPointerEnd);
       video.pause();
       video.removeAttribute('src');
       video.load();
@@ -585,23 +478,27 @@ export function ScrubHeroVideo({
         objectUrl = null;
       }
     };
-  }, [reducedMotion, saveData, videoSrc]);
+  }, [useBlobMode, videoSrc]);
 
   return (
     <div
       ref={containerRef}
       data-testid="scrub-hero-video"
       data-scrub-status={status}
-      data-scrub-source={sourceKind}
+      data-scrub-source={useBlobMode ? 'blob' : 'http'}
+      data-scrub-ready-state="0"
+      data-scrub-error="ok"
+      data-scrub-time="0.000"
+      data-scrub-duration="4.000"
+      data-scrub-seeking="0"
+      data-scrub-primed="0"
+      data-scrub-axis="-"
+      data-scrub-dx="0"
+      data-scrub-cancels="0"
       data-scrub-progress="0.000"
-      data-scrub-time="0.001"
-      data-scrub-dragging="false"
-      data-scrub-unlocked="false"
-      data-scrub-input="idle"
-      style={{ touchAction: 'pan-y' }}
       className={`relative overflow-hidden bg-[#0D0E10] cursor-grab active:cursor-grabbing ${className}`}
     >
-      {/* Permanent crisp WebP poster (pixel-matched to frame 0 of the 720p GOP-2 MP4) */}
+      {/* Permanent crisp WebP poster underneath (matches frame 0 seamlessly) */}
       {!imageFailed ? (
         <img
           src={posterSrc}
@@ -621,23 +518,21 @@ export function ScrubHeroVideo({
         />
       )}
 
-      {/* Mobile-hardened 720p GOP-2 MP4 Blob cutscene layer — zero autoplay loop */}
-      {!reducedMotion && !saveData ? (
-        <video
-          ref={videoRef}
-          muted
-          playsInline
-          preload="auto"
-          disablePictureInPicture
-          disableRemotePlayback
-          aria-hidden="true"
-          data-testid="scrub-hero-video-el"
-          data-video-ready={status === 'active' ? 'true' : 'false'}
-          className={`absolute inset-0 w-full h-full object-cover ${objectPositionClass} pointer-events-none select-none transition-opacity duration-200 ease-out ${
-            status === 'active' ? 'opacity-100' : 'opacity-0'
-          }`}
-        />
-      ) : null}
+      {/* Direct HTTP (or ?blob=1) 720p GOP-2 scrub video — visible immediately when readyState >= 1 */}
+      <video
+        ref={videoRef}
+        muted
+        playsInline
+        preload="auto"
+        disablePictureInPicture
+        disableRemotePlayback
+        aria-hidden="true"
+        data-testid="scrub-hero-video-el"
+        data-video-ready={status === 'active' ? 'true' : 'false'}
+        className={`absolute inset-0 w-full h-full object-cover ${objectPositionClass} pointer-events-none select-none transition-opacity duration-150 ease-out ${
+          status === 'active' ? 'opacity-100' : 'opacity-0'
+        }`}
+      />
     </div>
   );
 }

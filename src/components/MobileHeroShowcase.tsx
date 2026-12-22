@@ -88,6 +88,9 @@ export const MobileHeroShowcase = forwardRef<
   const barFillRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const mediaParallaxRefs = useRef<Array<HTMLDivElement | null>>([]);
   const copyParallaxRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const diagLine1Ref = useRef<HTMLDivElement | null>(null);
+  const diagLine2Ref = useRef<HTMLDivElement | null>(null);
+  const diagLine3Ref = useRef<HTMLDivElement | null>(null);
 
   const activeIndexRef = useRef<number>(0);
   activeIndexRef.current = activeIndex;
@@ -776,12 +779,12 @@ export const MobileHeroShowcase = forwardRef<
       data-scrub-hero-mode={isScrubActiveOnHero1 ? 'on' : 'off'}
       className="relative z-10 w-full h-[100svh] bg-[#0D0E10] overflow-x-clip select-none"
     >
-      {/* Original Right-Edge Vertical Progress Rail with Animated Chapter Counter (01 / 05 .. 05 / 05) */}
+      {/* Vertical Progress Rail hidden below 1024px (mobile/tablet) */}
       <nav
         aria-label="Navegação por capítulos"
         data-testid="mobile-progress-rail"
         data-scroll-counter={showCounter && isHeroInView ? 'visible' : 'hidden'}
-        className="absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-30 flex flex-col items-end h-[38vh] min-h-[200px] max-h-[360px] gap-1.5"
+        className="hidden lg:flex absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-30 flex-col items-end h-[38vh] min-h-[200px] max-h-[360px] gap-1.5"
       >
         {MOBILE_HERO_SLIDES.map((slide, idx) => {
           const isActive = idx === activeIndex;
@@ -861,6 +864,19 @@ export const MobileHeroShowcase = forwardRef<
           );
         })}
       </nav>
+
+      {/* Temporary diagnostic badge on Cena 1 (top-left below TopBar) */}
+      {isScrubActiveOnHero1 && activeIndex === 0 ? (
+        <div
+          data-testid="scrub-diag-badge"
+          aria-hidden="true"
+          className="absolute lg:hidden top-[calc(env(safe-area-inset-top)+74px)] left-3 text-[10px] leading-[1.35] font-mono bg-black/80 text-white px-2 py-1 pointer-events-none z-50 rounded-sm tabular-nums"
+        >
+          <div ref={diagLine1Ref}>src:http rs:0 err:ok sd:0 rm:0</div>
+          <div ref={diagLine2Ref}>t:0.00/4.00 seek:0</div>
+          <div ref={diagLine3Ref}>primed:0 axis:- dx:0px cancels:0</div>
+        </div>
+      ) : null}
 
       {/* Native 60/120Hz Horizontal Snap Track — zero preventDefault, vertical scroll passes straight through */}
       <div
@@ -952,6 +968,11 @@ export const MobileHeroShowcase = forwardRef<
                         reducedMotion={reducedMotion}
                         saveData={saveData}
                         onProgressChange={(p) => writeBarScale(0, p)}
+                        onDiagChange={(l1, l2, l3) => {
+                          if (diagLine1Ref.current) diagLine1Ref.current.textContent = l1;
+                          if (diagLine2Ref.current) diagLine2Ref.current.textContent = l2;
+                          if (diagLine3Ref.current) diagLine3Ref.current.textContent = l3;
+                        }}
                         className="absolute inset-0 w-full h-full"
                       />
                     ) : (
