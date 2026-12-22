@@ -73,6 +73,7 @@ interface ChapterRuntime {
   frameCount: number;
   sourceFrameCount: number;
   loadToken: number;
+  keyframesLoaded: boolean;
   loadedAll: boolean;
   decodeRevision: number;
 }
@@ -245,7 +246,13 @@ function pickNearestFrame(
 }
 
 /** Sub-frame interpolation resolution (crossfade steps between two adjacent film frames). */
-const FRAME_BLEND_STEPS = 24;
+const FRAME_BLEND_STEPS = 48;
+
+function smoothstep(edge0: number, edge1: number, x: number): number {
+  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
+  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
+  return t * t * (3 - 2 * t);
+}
 
 interface PickedFrames {
   source: FrameSource | null;
@@ -457,30 +464,29 @@ const perimeterVignetteCache = new WeakMap<CanvasRenderingContext2D, CachedPerim
 function getPerimeterVignette(
   ctx: CanvasRenderingContext2D,
   w: number,
-  h: number,
-  edgeAlphaQ: string
+  h: number
 ): CachedPerimeterVignette {
-  const key = `${w}x${h}:${edgeAlphaQ}`;
+  const key = `${w}x${h}`;
   const existing = perimeterVignetteCache.get(ctx);
   if (existing && existing.key === key) return existing;
 
   const edgeW = Math.round(w * 0.16);
   const leftV = ctx.createLinearGradient(0, 0, edgeW, 0);
-  leftV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  leftV.addColorStop(0, 'rgba(13, 14, 16, 0.72)');
   leftV.addColorStop(1, 'rgba(13, 14, 16, 0)');
 
   const rightV = ctx.createLinearGradient(w - edgeW, 0, w, 0);
   rightV.addColorStop(0, 'rgba(13, 14, 16, 0)');
-  rightV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  rightV.addColorStop(1, 'rgba(13, 14, 16, 0.72)');
 
   const edgeH = Math.round(h * 0.14);
   const topV = ctx.createLinearGradient(0, 0, 0, edgeH);
-  topV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  topV.addColorStop(0, 'rgba(13, 14, 16, 0.72)');
   topV.addColorStop(1, 'rgba(13, 14, 16, 0)');
 
   const botV = ctx.createLinearGradient(0, h - edgeH, 0, h);
   botV.addColorStop(0, 'rgba(13, 14, 16, 0)');
-  botV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  botV.addColorStop(1, 'rgba(13, 14, 16, 0.72)');
 
   const next: CachedPerimeterVignette = { key, edgeW, edgeH, leftV, rightV, topV, botV };
   perimeterVignetteCache.set(ctx, next);
@@ -571,9 +577,10 @@ function drawMatchCutAtmosphere(
     ctx.fillRect(0, 0, w, h);
   }
 
-  // Quantized cached perimeter depth vignette (avoids 4 gradient allocations per transition frame)
-  const edgeAlphaQ = (Math.round(peak * 24) / 24 * 0.72).toFixed(2);
-  const v = getPerimeterVignette(ctx, w, h, edgeAlphaQ);
+  // Continuous cached perimeter depth vignette (modulated cleanly via globalAlpha = peak)
+  const v = getPerimeterVignette(ctx, w, h);
+  ctx.save();
+  ctx.globalAlpha = peak;
   ctx.fillStyle = v.leftV;
   ctx.fillRect(0, 0, v.edgeW, h);
   ctx.fillStyle = v.rightV;
@@ -582,6 +589,7 @@ function drawMatchCutAtmosphere(
   ctx.fillRect(0, 0, w, v.edgeH);
   ctx.fillStyle = v.botV;
   ctx.fillRect(0, h - v.edgeH, w, v.edgeH);
+  ctx.restore();
 
   ctx.restore();
 }
@@ -616,10 +624,15 @@ export function ContinuousShowcase({
   const bottomHudRef = useRef<HTMLDivElement | null>(null);
   const bottomCueRef = useRef<HTMLDivElement | null>(null);
   const exitVeilRef = useRef<HTMLDivElement | null>(null);
+  const ambientGlowFromRef = useRef<HTMLDivElement | null>(null);
+  const ambientGlowToRef = useRef<HTMLDivElement | null>(null);
 
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [manifestsVersion, setManifestsVersion] = useState<number>(0);
   const [enhancerMode, setEnhancerMode] = useState<'webgl-cas' | '2d-native'>('2d-native');
+
+  const activeIndexRef = useRef<number>(0);
+  const wakePreloaderRef = useRef<() => void>(() => {});
 
   const onActiveChangeRef = useRef(onActiveChapterChange);
   onActiveChangeRef.current = onActiveChapterChange;
@@ -641,6 +654,7 @@ export function ContinuousShowcase({
       frameCount: 0,
       sourceFrameCount: 0,
       loadToken: 0,
+      keyframesLoaded: false,
       loadedAll: false,
       decodeRevision: 0,
     }))
@@ -662,6 +676,8 @@ export function ContinuousShowcase({
     lastCanvasSignature: '',
     lastProgressRailBar: -1,
     lastProgressBar: -1,
+    lastGlowFromBg: '',
+    lastGlowToBg: '',
     hiddenDesktopChapters: [false, true, true, true, true] as boolean[],
     hiddenMobileChapters: [false, true, true, true, true] as boolean[],
   });
@@ -806,42 +822,114 @@ export function ContinuousShowcase({
     };
   }, []);
 
-  // 2. Windowed Preloader (Active N & N+1) + Aggressive Eviction (> retentionRadius away)
+  // 2A. Eviction strictly outside retentionRadius + wake persistent preloader without cancelling active/neighbor work
   useEffect(() => {
+    activeIndexRef.current = activeIndex;
     if (manifestsVersion === 0) return;
-    let cancelled = false;
-    const currentBudget = budgetRef.current;
 
     const evictIndices = getEvictableChapterIndices(
       activeIndex,
       MEDIA_CHAPTERS.length,
-      currentBudget.retentionRadius
+      budgetRef.current.retentionRadius
     );
     for (const evictIdx of evictIndices) {
       const rt = runtimesRef.current[evictIdx];
-      if (!rt || rt.frames.length === 0) continue;
+      if (!rt || (rt.frames.length === 0 && !rt.keyframesLoaded && !rt.loadedAll)) continue;
       for (let i = 0; i < rt.frames.length; i++) {
         releaseFrameSource(rt.frames[i]);
         rt.frames[i] = null;
       }
       rt.frames = [];
       rt.loadToken += 1;
+      rt.keyframesLoaded = false;
       rt.loadedAll = false;
       rt.decodeRevision += 1;
     }
+    wakePreloaderRef.current();
+  }, [activeIndex, manifestsVersion, budget.retentionRadius]);
+
+  // 2B. Persistent Windowed Preloader (Active N & N+1/N-1):
+  //     Never discards in-flight Pass-2 frames on activeIndex flips within retentionRadius,
+  //     and keeps Pass-2 gently decoding (1 frame/batch, 16ms yield) during touch drag,
+  //     prioritizing frames nearest to live localProgress and chapter seam endpoints.
+  useEffect(() => {
+    if (manifestsVersion === 0) return;
+    let unmounted = false;
+    let pumping = false;
+    let repumpRequested = false;
+
+    const getPriorityIndices = (centerIdx: number, retentionRadius: number): number[] =>
+      [centerIdx, centerIdx + 1, centerIdx - 1].filter(
+        (i, pos, arr) =>
+          i >= 0 &&
+          i < MEDIA_CHAPTERS.length &&
+          Math.abs(i - centerIdx) <= retentionRadius &&
+          arr.indexOf(i) === pos
+      );
+
+    const pickPass2Batch = (
+      idx: number,
+      rt: ChapterRuntime,
+      decodeOrder: number[],
+      effectiveCount: number,
+      maxBatch: number
+    ): number[] => {
+      const batch: number[] = [];
+      const added = new Set<number>();
+      const tryPush = (frameIdx: number) => {
+        if (
+          batch.length < maxBatch &&
+          frameIdx >= 0 &&
+          frameIdx < effectiveCount &&
+          !rt.frames[frameIdx] &&
+          !added.has(frameIdx)
+        ) {
+          added.add(frameIdx);
+          batch.push(frameIdx);
+        }
+      };
+
+      // 1. Live cursor neighborhood around current localProgress (immediate adjacent i0/i1 frames under finger)
+      const storyNow = computeContinuousStoryFrame(
+        animRef.current.currentProgress,
+        MEDIA_CHAPTERS.length
+      );
+      const liveLocal = storyNow.chapters[idx]?.localProgress ?? 0;
+      const curIdx = progressToFrameIndex(liveLocal, effectiveCount);
+      tryPush(curIdx);
+      for (let d = 1; d <= 6 && batch.length < maxBatch; d++) {
+        tryPush(curIdx + d);
+        tryPush(curIdx - d);
+      }
+
+      // 2. Seam endpoints: last ~6 frames of N and first ~6 frames of N+1 stay dense before crossing
+      const seamSpan = Math.min(6, effectiveCount);
+      for (let s = 0; s < seamSpan && batch.length < maxBatch; s++) {
+        tryPush(effectiveCount - 1 - s);
+        tryPush(s);
+      }
+
+      // 3. Remaining frames from progressive decode order
+      for (let j = 0; j < decodeOrder.length && batch.length < maxBatch; j++) {
+        tryPush(decodeOrder[j]);
+      }
+
+      return batch;
+    };
 
     const loadChapterFrames = async (idx: number, phase: 'keyframes' | 'full') => {
       const chapter = MEDIA_CHAPTERS[idx];
       const rt = runtimesRef.current[idx];
       const manifest = rt?.manifest;
       if (!rt || !manifest || manifest.frameCount <= 0 || rt.loadedAll) return;
+      if (phase === 'keyframes' && rt.keyframesLoaded) return;
 
       const sourceCount = rt.sourceFrameCount > 0 ? rt.sourceFrameCount : manifest.frameCount;
       const effectiveCount = resolveEffectiveFrameCount(sourceCount, chapter?.targetFrames);
       if (effectiveCount <= 0) return;
 
-      const myToken = ++rt.loadToken;
-      const isStale = () => cancelled || rt.loadToken !== myToken;
+      const myToken = rt.loadToken;
+      const isStale = () => unmounted || rt.loadToken !== myToken;
 
       rt.sourceFrameCount = sourceCount;
       rt.frameCount = effectiveCount;
@@ -849,6 +937,7 @@ export function ContinuousShowcase({
         rt.frames = new Array<FrameSource | null>(effectiveCount).fill(null);
       }
 
+      const currentBudget = budgetRef.current;
       const isMobile = currentBudget.isMobileViewport;
       const rawBasePath =
         isMobile && manifest.mobileFramesPath ? manifest.mobileFramesPath : manifest.framesPath;
@@ -869,6 +958,7 @@ export function ContinuousShowcase({
           if (finalFrame) {
             rt.frames[finalIdx] = finalFrame;
             rt.decodeRevision += 1;
+            rt.keyframesLoaded = true;
             rt.loadedAll = true;
             animRef.current.needsDraw = true;
             animRef.current.forceCanvasDraw = true;
@@ -901,18 +991,76 @@ export function ContinuousShowcase({
         }
       }
 
-      const pass1KeyframeCount = Math.ceil(effectiveCount / Math.max(1, currentBudget.keyframeStride)) + 2;
-      const targetLen =
-        phase === 'keyframes' ? Math.min(decodeOrder.length, pass1KeyframeCount) : decodeOrder.length;
+      const pass1KeyframeCount =
+        Math.ceil(effectiveCount / Math.max(1, currentBudget.keyframeStride)) + 2;
       const batchSize = currentBudget.decodeBatchSize;
-      for (let offset = 1; offset < targetLen; offset += batchSize) {
-        if (isStale()) return;
-        const batchIndices: number[] = [];
-        for (let j = offset; j < Math.min(offset + batchSize, targetLen); j++) {
-          const frameIdx = decodeOrder[j];
-          if (!rt.frames[frameIdx]) batchIndices.push(frameIdx);
+
+      if (phase === 'keyframes') {
+        const targetLen = Math.min(decodeOrder.length, pass1KeyframeCount);
+        for (let offset = 1; offset < targetLen; offset += batchSize) {
+          if (isStale()) return;
+          const batchIndices: number[] = [];
+          for (let j = offset; j < Math.min(offset + batchSize, targetLen); j++) {
+            const frameIdx = decodeOrder[j];
+            if (!rt.frames[frameIdx]) batchIndices.push(frameIdx);
+          }
+          if (batchIndices.length === 0) continue;
+
+          const bitmaps = await Promise.all(
+            batchIndices.map((frameIdx) => decodeBitmap(getFrameUrl(frameIdx), maxDecodeH))
+          );
+
+          if (isStale()) {
+            bitmaps.forEach(releaseFrameSource);
+            return;
+          }
+
+          bitmaps.forEach((bmp, k) => {
+            if (bmp) rt.frames[batchIndices[k]] = bmp;
+          });
+          rt.decodeRevision += 1;
+          animRef.current.needsDraw = true;
+          animRef.current.forceCanvasDraw = true;
+          wakeLoopRef.current();
+
+          if (getScrollInputState().isTouchDragging) {
+            await yieldForTouchResponsiveness(16);
+          }
         }
-        if (batchIndices.length === 0) continue;
+        if (!isStale()) {
+          rt.keyframesLoaded = true;
+        }
+        return;
+      }
+
+      // Pass-2 full fill: stays active gently during touch drag (1 frame/batch + 16ms yield)
+      // prioritizing live cursor neighborhood & seam endpoints; yields cleanly if a new neighbor needs Pass-1.
+      while (!isStale()) {
+        let offscreenWaits = 0;
+        while (!isStale() && !isVisibleRef.current && offscreenWaits < 40) {
+          await yieldForTouchResponsiveness(90);
+          offscreenWaits += 1;
+        }
+        if (isStale()) return;
+
+        // If activeIndex shifted and a newly adjacent chapter still lacks Pass-1 keyframes, yield to pump()
+        const livePriority = getPriorityIndices(activeIndexRef.current, currentBudget.retentionRadius);
+        const needsUrgentKeyframes = livePriority.some((pIdx) => {
+          const pRt = runtimesRef.current[pIdx];
+          return pRt && pRt.manifest && pRt.manifest.frameCount > 0 && !pRt.keyframesLoaded && !pRt.loadedAll;
+        });
+        if (needsUrgentKeyframes) {
+          repumpRequested = true;
+          return;
+        }
+
+        const isDraggingNow = getScrollInputState().isTouchDragging;
+        const stepBatch = isDraggingNow ? 1 : batchSize;
+        const batchIndices = pickPass2Batch(idx, rt, decodeOrder, effectiveCount, stepBatch);
+        if (batchIndices.length === 0) {
+          rt.loadedAll = true;
+          return;
+        }
 
         const bitmaps = await Promise.all(
           batchIndices.map((frameIdx) => decodeBitmap(getFrameUrl(frameIdx), maxDecodeH))
@@ -923,72 +1071,74 @@ export function ContinuousShowcase({
           return;
         }
 
+        let decodedAny = false;
         bitmaps.forEach((bmp, k) => {
-          if (bmp) rt.frames[batchIndices[k]] = bmp;
+          if (bmp) {
+            rt.frames[batchIndices[k]] = bmp;
+            decodedAny = true;
+          }
         });
-        rt.decodeRevision += 1;
-        animRef.current.needsDraw = true;
-        animRef.current.forceCanvasDraw = true;
-        wakeLoopRef.current();
+        if (decodedAny) {
+          rt.decodeRevision += 1;
+          animRef.current.needsDraw = true;
+          animRef.current.forceCanvasDraw = true;
+          wakeLoopRef.current();
+        } else {
+          // Avoid infinite loop if a frame fetch fails permanently
+          break;
+        }
 
-        // Pass-1 keyframes rush through so 0..100% scrubbing works immediately;
-        // Pass-2 in-between frames yield gently while actively dragging or off-screen.
-        if (offset >= pass1KeyframeCount) {
-          let waitLoops = 0;
-          while (
-            !isStale() &&
-            waitLoops < 40 &&
-            (getScrollInputState().isTouchDragging || !isVisibleRef.current)
-          ) {
-            await yieldForTouchResponsiveness(90);
-            waitLoops += 1;
-          }
-          if (isStale()) return;
-          if (currentBudget.tier === 'lite') {
-            await yieldForIdleDecode(48);
-          } else if (currentBudget.isMobileViewport) {
-            await yieldForIdleDecode(28);
-          } else {
-            await yieldForIdleDecode(16);
-          }
-        } else if (getScrollInputState().isTouchDragging) {
-          await yieldForTouchResponsiveness(20);
+        if (isDraggingNow) {
+          await yieldForTouchResponsiveness(16);
+        } else if (currentBudget.tier === 'lite') {
+          await yieldForIdleDecode(48);
+        } else if (currentBudget.isMobileViewport) {
+          await yieldForIdleDecode(28);
+        } else {
+          await yieldForIdleDecode(16);
         }
       }
+    };
 
-      if (phase === 'full' && !isStale()) {
-        rt.loadedAll = true;
+    const pump = async () => {
+      if (pumping || unmounted) {
+        repumpRequested = true;
+        return;
+      }
+      pumping = true;
+      try {
+        do {
+          repumpRequested = false;
+          const currentBudget = budgetRef.current;
+          const priorityIndices = getPriorityIndices(
+            activeIndexRef.current,
+            currentBudget.retentionRadius
+          );
+          for (let k = 0; k < priorityIndices.length; k++) {
+            if (unmounted) return;
+            await loadChapterFrames(priorityIndices[k], 'keyframes');
+          }
+          for (let k = 0; k < priorityIndices.length; k++) {
+            if (unmounted) return;
+            await loadChapterFrames(priorityIndices[k], 'full');
+            if (repumpRequested) break;
+          }
+        } while (repumpRequested && !unmounted);
+      } finally {
+        pumping = false;
       }
     };
 
-    const priorityIndices = [activeIndex, activeIndex + 1, activeIndex - 1].filter(
-      (i, pos, arr) =>
-        i >= 0 &&
-        i < MEDIA_CHAPTERS.length &&
-        Math.abs(i - activeIndex) <= currentBudget.retentionRadius &&
-        arr.indexOf(i) === pos
-    );
-
-    // 2-phase priority: warm Pass-1 keyframes for active N AND incoming N+1 first so the next
-    // chapter is already decoded before the user reaches the transition boundary, then fill Pass-2.
-    const run = async () => {
-      for (let k = 0; k < priorityIndices.length; k++) {
-        if (cancelled) return;
-        await loadChapterFrames(priorityIndices[k], 'keyframes');
-      }
-      for (let k = 0; k < priorityIndices.length; k++) {
-        if (cancelled) return;
-        await loadChapterFrames(priorityIndices[k], 'full');
-      }
+    wakePreloaderRef.current = () => {
+      void pump();
     };
-
-    void run();
+    void pump();
 
     return () => {
-      cancelled = true;
+      unmounted = true;
+      wakePreloaderRef.current = () => {};
     };
   }, [
-    activeIndex,
     manifestsVersion,
     reducedMotion,
     budget.frameStride,
@@ -1122,8 +1272,11 @@ export function ContinuousShowcase({
     const a = animRef.current;
     const watchdog = new FrameBudgetWatchdog(28, 8);
     const desktopWatchdog = new FrameBudgetWatchdog(32, 10);
-    // Adaptive 16ms moving-average guard: automatically disables the 2nd sub-frame drawImage on weak mobile GPUs
-    const mobileBlendGuard = new MovingAverageFrameGuard(16, 0.2, 8);
+    // Measure real CPU renderFrame() duration (immune to normal 60Hz 16.67ms vsync cadence);
+    // trips only if main-thread canvas draw genuinely averages > 12ms over 12 frames (ignoring > 120ms pauses).
+    const mobileBlendGuard = new MovingAverageFrameGuard(12, 0.2, 12);
+    let pendingDprDowngrade = false;
+    let lastFrameInTransition = false;
     const glCanvas = glCanvasRef.current;
     let casDowngraded = false;
     let enhancer: WebGLHeroEnhancer | null = null;
@@ -1247,14 +1400,36 @@ export function ContinuousShowcase({
     let cachedScratchVMaskStd: CanvasGradient | null = null;
     let cachedScratchVMaskCar: CanvasGradient | null = null;
     let cachedScratchVMaskImoveis: CanvasGradient | null = null;
-    let cachedScratchMobileHMask: CanvasGradient | null = null;
+    let cachedScratchMobileHLeft: CanvasGradient | null = null;
+    let cachedScratchMobileHRight: CanvasGradient | null = null;
     let cachedScratchMobileVMaskStd: CanvasGradient | null = null;
     let cachedScratchMobileVMaskCar: CanvasGradient | null = null;
 
     let cachedMobileGradKey = '';
     let cachedMobileTopGrad: CanvasGradient | null = null;
     let cachedMobileBotGrad: CanvasGradient | null = null;
+    let cachedCarMaskKey = '';
+    let cachedCarMaskBottom = 0;
     let cachedMobileCarTopMask: CanvasGradient | null = null;
+
+    const drawMobileCarTopMask = (
+      targetCtx: CanvasRenderingContext2D,
+      drawY: number,
+      drawH: number
+    ) => {
+      const maskBottom = Math.max(Math.round(logicalH * 0.24), Math.round(drawY + drawH * 0.26));
+      const key = `${maskBottom}:${logicalH}`;
+      if (key !== cachedCarMaskKey || !cachedMobileCarTopMask) {
+        cachedCarMaskKey = key;
+        cachedCarMaskBottom = maskBottom;
+        cachedMobileCarTopMask = targetCtx.createLinearGradient(0, 0, 0, maskBottom);
+        cachedMobileCarTopMask.addColorStop(0, '#0D0E10');
+        cachedMobileCarTopMask.addColorStop(0.62, 'rgba(13, 14, 16, 0.88)');
+        cachedMobileCarTopMask.addColorStop(1, 'rgba(13, 14, 16, 0)');
+      }
+      targetCtx.fillStyle = cachedMobileCarTopMask;
+      targetCtx.fillRect(0, 0, logicalW, cachedCarMaskBottom);
+    };
 
     const ensureScratchMasks = (sw: number, sh: number) => {
       if (!scratchCtx) return;
@@ -1289,13 +1464,16 @@ export function ContinuousShowcase({
         cachedScratchVMaskImoveis.addColorStop(0.76, 'rgba(0,0,0,1)');
         cachedScratchVMaskImoveis.addColorStop(1, 'rgba(0,0,0,0)');
 
-        // Mobile portrait composite masks aligned exactly to settled top (12%/20%) & bottom (14%) feathers
-        cachedScratchMobileHMask = scratchCtx.createLinearGradient(0, 0, sw, 0);
-        cachedScratchMobileHMask.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchMobileHMask.addColorStop(0.14, 'rgba(0,0,0,1)');
-        cachedScratchMobileHMask.addColorStop(0.86, 'rgba(0,0,0,1)');
-        cachedScratchMobileHMask.addColorStop(1, 'rgba(0,0,0,0)');
+        // Continuous source-over lateral studio vignettes (modulated by globalAlpha = maskStrength; NEVER on destination-in)
+        cachedScratchMobileHLeft = scratchCtx.createLinearGradient(0, 0, sw * 0.14, 0);
+        cachedScratchMobileHLeft.addColorStop(0, '#0D0E10');
+        cachedScratchMobileHLeft.addColorStop(1, 'rgba(13, 14, 16, 0)');
 
+        cachedScratchMobileHRight = scratchCtx.createLinearGradient(sw * 0.86, 0, sw, 0);
+        cachedScratchMobileHRight.addColorStop(0, 'rgba(13, 14, 16, 0)');
+        cachedScratchMobileHRight.addColorStop(1, '#0D0E10');
+
+        // Mobile portrait vertical destination-in masks with exact stop parity to settled top (12%/20%) & bottom (14%) feathers
         cachedScratchMobileVMaskStd = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchMobileVMaskStd.addColorStop(0, 'rgba(0,0,0,0)');
         cachedScratchMobileVMaskStd.addColorStop(0.12, 'rgba(0,0,0,1)');
@@ -1304,9 +1482,7 @@ export function ContinuousShowcase({
 
         cachedScratchMobileVMaskCar = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchMobileVMaskCar.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchMobileVMaskCar.addColorStop(0.12, 'rgba(0,0,0,0.06)');
-        cachedScratchMobileVMaskCar.addColorStop(0.2, 'rgba(0,0,0,0.45)');
-        cachedScratchMobileVMaskCar.addColorStop(0.28, 'rgba(0,0,0,1)');
+        cachedScratchMobileVMaskCar.addColorStop(0.2, 'rgba(0,0,0,1)');
         cachedScratchMobileVMaskCar.addColorStop(0.86, 'rgba(0,0,0,1)');
         cachedScratchMobileVMaskCar.addColorStop(1, 'rgba(0,0,0,0)');
       } else {
@@ -1475,26 +1651,44 @@ export function ContinuousShowcase({
         const drawY = baseRect.dy - (drawH - baseRect.dh) * 0.5 + casasParallaxY + extraOffsetY;
 
         if ((isCompositePass || extraRotateRad !== 0) && scratchCtx) {
-          // Alpha-feather in local source space BEFORE rotation/compositing:
-          // prevents rotated diagonal border seams, eliminates opaque dark slicing bands over the
-          // outgoing chapter, and avoids per-frame CanvasGradient allocations during mobile transitions.
+          // Alpha-feather vertically in local source space BEFORE rotation/compositing,
+          // and apply continuous source-over lateral studio vignette (0 -> 1) so micro-tremors
+          // never trigger binary edge snaps while keeping the center 100% untouched.
           const sw = Math.max(2, srcW);
           const sh = Math.max(2, srcH);
           ensureScratchMasks(sw, sh);
 
           scratchCtx.save();
           scratchCtx.globalCompositeOperation = 'source-over';
+          scratchCtx.globalAlpha = 1;
           scratchCtx.imageSmoothingEnabled = true;
           scratchCtx.imageSmoothingQuality = dynamicSmoothing;
           blitBlended(scratchCtx, source, blendSource, blendT, 0, 0, sw, sh);
 
-          scratchCtx.globalCompositeOperation = 'destination-in';
-          const needsLateralMask =
-            drawX > 2 || drawX + drawW < logicalW - 2 || Math.abs(extraRotateRad) > 0.002;
-          if (needsLateralMask && cachedScratchMobileHMask && scratchMaskW === sw && scratchMaskH === sh) {
-            scratchCtx.fillStyle = cachedScratchMobileHMask;
-            scratchCtx.fillRect(0, 0, sw, sh);
+          const insetPx = Math.max(0, drawX, logicalW - (drawX + drawW));
+          const rotStrength = smoothstep(0.0005, 0.012, Math.abs(extraRotateRad));
+          const insetStrength = smoothstep(0, 20, insetPx);
+          const maskStrength = Math.max(rotStrength, insetStrength);
+          if (
+            maskStrength > 0.001 &&
+            cachedScratchMobileHLeft &&
+            cachedScratchMobileHRight &&
+            scratchMaskW === sw &&
+            scratchMaskH === sh
+          ) {
+            scratchCtx.save();
+            scratchCtx.globalCompositeOperation = 'source-over';
+            scratchCtx.globalAlpha = maskStrength;
+            const sideW = Math.ceil(sw * 0.14) + 2;
+            scratchCtx.fillStyle = cachedScratchMobileHLeft;
+            scratchCtx.fillRect(0, 0, sideW, sh);
+            scratchCtx.fillStyle = cachedScratchMobileHRight;
+            scratchCtx.fillRect(sw - sideW, 0, sideW, sh);
+            scratchCtx.restore();
           }
+
+          scratchCtx.globalCompositeOperation = 'destination-in';
+          scratchCtx.globalAlpha = 1;
           const vMask =
             chapterId === 'viaturas' ? cachedScratchMobileVMaskCar : cachedScratchMobileVMaskStd;
           if (vMask) {
@@ -1514,35 +1708,42 @@ export function ContinuousShowcase({
             targetCtx.drawImage(scratchCanvas, drawX, drawY, drawW, drawH);
           }
           targetCtx.restore();
+
+          // Apply the exact same top studio mask for Viaturas (scaled automatically by targetCtx.globalAlpha = inAlpha/outAlpha)
+          if (chapterId === 'viaturas') {
+            drawMobileCarTopMask(targetCtx, drawY, drawH);
+          }
         } else {
           blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, drawW, drawH);
 
-          // Feather lateral edges only when frame is genuinely inset from viewport edges (e.g. tablet)
-          if (drawX > 2) {
+          // Continuous lateral studio vignette when frame is inset from viewport edges (zero binary snap)
+          const insetPx = Math.max(0, drawX, logicalW - (drawX + drawW));
+          const insetStrength = smoothstep(0, 20, insetPx);
+          if (insetStrength > 0.001) {
             const sideFeather = Math.max(40, drawW * 0.14);
-            const leftGrad = targetCtx.createLinearGradient(drawX - 4, 0, drawX + sideFeather, 0);
-            leftGrad.addColorStop(0, '#0D0E10');
-            leftGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
-            targetCtx.fillStyle = leftGrad;
-            targetCtx.fillRect(drawX - 4, drawY - 4, sideFeather + 4, drawH + 8);
-          }
-          if (drawX + drawW < logicalW - 2) {
-            const sideFeather = Math.max(40, drawW * 0.14);
-            const rightStart = drawX + drawW - sideFeather;
-            const rightGrad = targetCtx.createLinearGradient(rightStart, 0, drawX + drawW + 4, 0);
-            rightGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
-            rightGrad.addColorStop(1, '#0D0E10');
-            targetCtx.fillStyle = rightGrad;
-            targetCtx.fillRect(rightStart, drawY - 4, sideFeather + 4, drawH + 8);
+            const prevAlpha = targetCtx.globalAlpha;
+            targetCtx.globalAlpha = prevAlpha * insetStrength;
+            if (drawX > 0) {
+              const leftGrad = targetCtx.createLinearGradient(drawX - 4, 0, drawX + sideFeather, 0);
+              leftGrad.addColorStop(0, '#0D0E10');
+              leftGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
+              targetCtx.fillStyle = leftGrad;
+              targetCtx.fillRect(drawX - 4, drawY - 4, sideFeather + 4, drawH + 8);
+            }
+            if (drawX + drawW < logicalW) {
+              const rightStart = drawX + drawW - sideFeather;
+              const rightGrad = targetCtx.createLinearGradient(rightStart, 0, drawX + drawW + 4, 0);
+              rightGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
+              rightGrad.addColorStop(1, '#0D0E10');
+              targetCtx.fillStyle = rightGrad;
+              targetCtx.fillRect(rightStart, drawY - 4, sideFeather + 4, drawH + 8);
+            }
+            targetCtx.globalAlpha = prevAlpha;
           }
 
           const topFeather = Math.max(48, drawH * (chapterId === 'viaturas' ? 0.2 : 0.12));
           const botFeather = Math.max(58, drawH * 0.14);
           const botStart = drawY + drawH - botFeather;
-          const maskBottom =
-            chapterId === 'viaturas'
-              ? Math.max(Math.round(logicalH * 0.24), Math.round(drawY + drawH * 0.26))
-              : 0;
           const gradKey = `${chapterId}:${Math.round(drawY)}:${Math.round(drawH)}:${logicalH}`;
 
           if (gradKey !== cachedMobileGradKey) {
@@ -1554,15 +1755,6 @@ export function ContinuousShowcase({
             cachedMobileBotGrad = targetCtx.createLinearGradient(0, botStart, 0, drawY + drawH + 4);
             cachedMobileBotGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
             cachedMobileBotGrad.addColorStop(1, '#0D0E10');
-
-            if (chapterId === 'viaturas') {
-              cachedMobileCarTopMask = targetCtx.createLinearGradient(0, 0, 0, maskBottom);
-              cachedMobileCarTopMask.addColorStop(0, '#0D0E10');
-              cachedMobileCarTopMask.addColorStop(0.62, 'rgba(13, 14, 16, 0.88)');
-              cachedMobileCarTopMask.addColorStop(1, 'rgba(13, 14, 16, 0)');
-            } else {
-              cachedMobileCarTopMask = null;
-            }
           }
 
           if (cachedMobileTopGrad) {
@@ -1573,9 +1765,8 @@ export function ContinuousShowcase({
             targetCtx.fillStyle = cachedMobileBotGrad;
             targetCtx.fillRect(drawX - 4, botStart, drawW + 8, botFeather + 4);
           }
-          if (chapterId === 'viaturas' && cachedMobileCarTopMask) {
-            targetCtx.fillStyle = cachedMobileCarTopMask;
-            targetCtx.fillRect(0, 0, logicalW, maskBottom);
+          if (chapterId === 'viaturas') {
+            drawMobileCarTopMask(targetCtx, drawY, drawH);
           }
         }
       } else {
@@ -1703,6 +1894,7 @@ export function ContinuousShowcase({
       );
       if (stableActiveIndex !== a.lastReportedIndex) {
         a.lastReportedIndex = stableActiveIndex;
+        activeIndexRef.current = stableActiveIndex;
         setActiveIndex(stableActiveIndex);
         onActiveChangeRef.current(stableActiveIndex);
       }
@@ -1727,6 +1919,36 @@ export function ContinuousShowcase({
 
       // Build dirty-frame signature (tracks rounded frame indices, active geometric wipe, & parallax)
       const trans = !reducedMotion ? story.activeTransition : null;
+      lastFrameInTransition = trans !== null;
+
+      // Crossfade dual ambient glow layers directly inside rAF (synchronized to trans.outAlpha/inAlpha; zero hue snap)
+      const glowFromEl = ambientGlowFromRef.current;
+      const glowToEl = ambientGlowToRef.current;
+      if (glowFromEl && glowToEl) {
+        if (trans) {
+          const fromBg = AMBIENT_GLOWS[MEDIA_CHAPTERS[trans.fromIndex].ambientHue];
+          const toBg = AMBIENT_GLOWS[MEDIA_CHAPTERS[trans.toIndex].ambientHue];
+          if (a.lastGlowFromBg !== fromBg) {
+            a.lastGlowFromBg = fromBg;
+            glowFromEl.style.background = fromBg;
+          }
+          if (a.lastGlowToBg !== toBg) {
+            a.lastGlowToBg = toBg;
+            glowToEl.style.background = toBg;
+          }
+          writeStyle(glowFromEl, 'opacity', trans.outAlpha.toFixed(3));
+          writeStyle(glowToEl, 'opacity', trans.inAlpha.toFixed(3));
+        } else {
+          const settledBg = AMBIENT_GLOWS[MEDIA_CHAPTERS[story.activeIndex].ambientHue];
+          if (a.lastGlowFromBg !== settledBg) {
+            a.lastGlowFromBg = settledBg;
+            glowFromEl.style.background = settledBg;
+          }
+          writeStyle(glowFromEl, 'opacity', '1');
+          writeStyle(glowToEl, 'opacity', '0');
+        }
+      }
+
       const parallaxSig =
         isDesktop && !reducedMotion
           ? `${Math.round(a.smoothMouseX * 40)},${Math.round(a.smoothMouseY * 40)}`
@@ -1737,7 +1959,7 @@ export function ContinuousShowcase({
       const cP = a.currentCurtainProgress;
       const isViewportMobile = logicalW < 1024;
       const curtainExit = computeShowcaseExitCurtainState(cP, reducedMotion, isViewportMobile);
-      // Sub-frame crossfade active on both desktop & mobile (guarded by 16ms rolling average watchdog on weak mobile)
+      // Sub-frame crossfade active on both desktop & mobile (guarded by real CPU draw-time average on mobile)
       const allowBlendNow = dynamicBlend && !reducedMotion;
 
       let canvasSignature = '';
@@ -1754,7 +1976,7 @@ export function ContinuousShowcase({
           story.chapters[trans.toIndex].localProgress,
           allowBlendNow
         );
-        const transQuant = isViewportMobile ? 200 : 320;
+        const transQuant = 1000;
         canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * transQuant)}|${trans.fromIndex}:${blendSignature(fromPicked)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPicked)}:${toRt.decodeRevision}@${parallaxSig}`;
       } else {
         const idx = story.activeIndex;
@@ -2138,14 +2360,14 @@ export function ContinuousShowcase({
       });
 
       // FPS-independent exponential damping: 1 - Math.exp(-stiffness * dt) across 60Hz, 90Hz & 120Hz.
-      // Balanced stiffness (16-18): faithful touch tracking with velvety sub-frame continuity.
+      // Tighter drag lock (24) while finger is touching, velvety coast (18) after release.
       const isTouchLike = isMobile || input.modality === 'touch';
       const storyStiffness = isTouchLike
         ? input.isTouchDragging
-          ? 18
-          : 16
+          ? 24
+          : 18
         : Math.max(14, Math.min(18, profile.storyResponsiveness));
-      const curtainStiffness = isTouchLike ? 18 : 17;
+      const curtainStiffness = isTouchLike ? 20 : 17;
       const settleEps = 0.0001;
 
       const nextP = stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
@@ -2181,11 +2403,23 @@ export function ContinuousShowcase({
 
       if (changed || a.needsDraw) {
         a.needsDraw = false;
+        const tickStartMs = performance.now();
         renderFrame();
+        const cpuDrawMs = Math.max(0.05, performance.now() - tickStartMs);
 
-        // Adaptive 16ms moving-average guard on mobile: disables 2nd crossfade drawImage if weak GPU struggles
+        // Apply any deferred DPR step-down strictly once settled outside an active chapter transition
+        if (pendingDprDowngrade && !lastFrameInTransition && dynamicDprCeiling > 1) {
+          pendingDprDowngrade = false;
+          dynamicDprCeiling = isMobile ? 1 : 1.25;
+          dynamicSmoothing = isMobile ? 'low' : 'medium';
+          syncSize(true);
+          a.needsDraw = false;
+          renderFrame();
+        }
+
+        // Measure real CPU renderFrame() time on mobile (never false-trips on normal 60Hz 16.67ms vsync)
         if (lastTickTime > 0 && isMobile && dynamicBlend) {
-          if (mobileBlendGuard.record(rawDeltaMs)) {
+          if (mobileBlendGuard.record(cpuDrawMs)) {
             dynamicBlend = false;
             a.forceCanvasDraw = true;
           }
@@ -2207,11 +2441,15 @@ export function ContinuousShowcase({
               a.forceCanvasDraw = true;
               activeWatchdog.reset();
             } else if (dynamicDprCeiling > 1) {
-              dynamicDprCeiling = isMobile ? 1 : 1.25;
-              dynamicSmoothing = isMobile ? 'low' : 'medium';
-              syncSize(true);
-              a.needsDraw = false;
-              renderFrame();
+              if (lastFrameInTransition) {
+                pendingDprDowngrade = true;
+              } else {
+                dynamicDprCeiling = isMobile ? 1 : 1.25;
+                dynamicSmoothing = isMobile ? 'low' : 'medium';
+                syncSize(true);
+                a.needsDraw = false;
+                renderFrame();
+              }
             }
           }
         }
@@ -2320,10 +2558,17 @@ export function ContinuousShowcase({
           className="absolute inset-0 z-0 w-full h-full block pointer-events-none"
         />
 
-        {/* Subtle Atmospheric Studio Glow Shifting Quietly Per Chapter */}
+        {/* Subtle Atmospheric Studio Glow — Dual-Layer Opacity Crossfade Synchronized With Seam Alpha */}
         <div
+          ref={ambientGlowFromRef}
           aria-hidden="true"
-          style={{ background: AMBIENT_GLOWS[activeChapter.ambientHue] }}
+          style={{ background: AMBIENT_GLOWS[MEDIA_CHAPTERS[0].ambientHue], opacity: 1 }}
+          className="pointer-events-none absolute inset-0 z-10"
+        />
+        <div
+          ref={ambientGlowToRef}
+          aria-hidden="true"
+          style={{ background: AMBIENT_GLOWS[MEDIA_CHAPTERS[1].ambientHue], opacity: 0 }}
           className="pointer-events-none absolute inset-0 z-10"
         />
 
