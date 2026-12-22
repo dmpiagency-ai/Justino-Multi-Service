@@ -6,10 +6,15 @@ import {
   clampSlideIndex,
   computeNextAutoAdvanceIndex,
   computeSlideIndexFromScroll,
+  computeSwipeParallax,
+  computeVideoProgress,
+  getFallbackDurationSec,
   resolveChapterIndexById,
   resolveSlideVideoLoadState,
+  resolveVideoDurationSec,
   shouldAutoAdvance,
   shouldPlaySlideVideo,
+  shouldTriggerOneShotAutoAdvance,
 } from './mobileShowcase';
 
 test('MOBILE_HERO_SLIDES aligns 1:1 with MEDIA_CHAPTERS, curated WebP posters, and Cloudinary mobileVideoUrl', () => {
@@ -145,4 +150,54 @@ test('shouldPlaySlideVideo allows strictly 1 active video only when in view, vis
   assert.equal(shouldPlaySlideVideo({ ...base, isTabHidden: true }), false);
   assert.equal(shouldPlaySlideVideo({ ...base, prefersReducedMotion: true }), false);
   assert.equal(shouldPlaySlideVideo({ ...base, saveData: true }), false);
+});
+
+test('one-shot duration fallbacks and progress clamp match real clips (4s for 01-04, 5s for 05)', () => {
+  assert.equal(getFallbackDurationSec(0), 4);
+  assert.equal(getFallbackDurationSec(3), 4);
+  assert.equal(getFallbackDurationSec(4), 5);
+  assert.equal(resolveVideoDurationSec(4.583, 3), 4.583);
+  assert.equal(resolveVideoDurationSec(Number.NaN, 1), 4);
+  assert.equal(resolveVideoDurationSec(0, 4), 5);
+  assert.equal(computeVideoProgress(2, 4), 0.5);
+  assert.equal(computeVideoProgress(9, 4), 1);
+  assert.equal(computeVideoProgress(-1, 4), 0);
+  assert.equal(computeVideoProgress(1, 0), 0);
+});
+
+test('shouldTriggerOneShotAutoAdvance advances 01..04 before interaction and stops permanently on 05', () => {
+  const base = {
+    hasUserInteracted: false,
+    activeIndex: 0,
+    totalSlides: 5,
+    isHeroInView: true,
+    isTabHidden: false,
+    prefersReducedMotion: false,
+  };
+  assert.equal(shouldTriggerOneShotAutoAdvance(base), true);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, activeIndex: 3 }), true);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, activeIndex: 4 }), false);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, hasUserInteracted: true }), false);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, isHeroInView: false }), false);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, isTabHidden: true }), false);
+  assert.equal(shouldTriggerOneShotAutoAdvance({ ...base, prefersReducedMotion: true }), false);
+});
+
+test('computeSwipeParallax stays exact at rest and guarantees zero black lateral edges across [-1, 1]', () => {
+  const rest = computeSwipeParallax(0);
+  assert.equal(rest.mediaTranslatePct, 0);
+  assert.equal(rest.mediaScale, 1);
+  assert.equal(rest.copyTranslatePx, 0);
+  assert.equal(rest.copyOpacity, 1);
+
+  for (const d of [-1, -0.75, -0.5, -0.25, 0.25, 0.5, 0.75, 1]) {
+    const p = computeSwipeParallax(d);
+    const shiftFrac = Math.abs(p.mediaTranslatePct) / 100;
+    const edgeOverscanFrac = (p.mediaScale - 1) / 2;
+    assert.ok(
+      edgeOverscanFrac >= shiftFrac,
+      `d=${d}: overscan ${edgeOverscanFrac} must cover shift ${shiftFrac}`
+    );
+    assert.ok(p.copyOpacity >= 0.25 && p.copyOpacity <= 1);
+  }
 });

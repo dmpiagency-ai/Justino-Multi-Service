@@ -13,6 +13,8 @@ export interface MobileHeroSlideConfig {
   taglineAfter: string;
   isCompactBody?: boolean;
   needsStrongTopScrim?: boolean;
+  /** Vertical upward lift (%) matching ContinuousShowcase MOBILE_PORTRAIT_FRAMING so copy clears bottom subjects */
+  liftPct: number;
 }
 
 export const MOBILE_AUTO_ADVANCE_MS = 5500;
@@ -34,6 +36,7 @@ export const MOBILE_HERO_SLIDES: readonly MobileHeroSlideConfig[] = [
     taglineBefore: 'Potência e acabamento elegante ',
     taglineHighlight: 'a bom preço',
     taglineAfter: ' na sua mão.',
+    liftPct: -10.5,
   },
   {
     chapterIndex: 1,
@@ -47,6 +50,7 @@ export const MOBILE_HERO_SLIDES: readonly MobileHeroSlideConfig[] = [
     taglineHighlight: 'documentação em dia',
     taglineAfter: '.',
     needsStrongTopScrim: true,
+    liftPct: -4.5,
   },
   {
     chapterIndex: 2,
@@ -59,6 +63,7 @@ export const MOBILE_HERO_SLIDES: readonly MobileHeroSlideConfig[] = [
     taglineBefore: 'Mais diversão e entretenimento ',
     taglineHighlight: 'em alta resolução',
     taglineAfter: '.',
+    liftPct: -6.5,
   },
   {
     chapterIndex: 3,
@@ -71,6 +76,7 @@ export const MOBILE_HERO_SLIDES: readonly MobileHeroSlideConfig[] = [
     taglineBefore: 'Fluidez para trabalhar e ',
     taglineHighlight: 'ecrã de cinema',
     taglineAfter: ' para relaxar.',
+    liftPct: -15.5,
   },
   {
     chapterIndex: 4,
@@ -85,6 +91,7 @@ export const MOBILE_HERO_SLIDES: readonly MobileHeroSlideConfig[] = [
     taglineHighlight: 'sem gastar demais',
     taglineAfter: '.',
     isCompactBody: true,
+    liftPct: -9.5,
   },
 ] as const;
 
@@ -185,4 +192,79 @@ export function readConnectionSaveData(): boolean {
     }
   ).connection;
   return Boolean(conn?.saveData);
+}
+
+/** Pause on final frame before auto-advancing (prior to any manual user interaction). */
+export const MOBILE_END_HOLD_MS = 700;
+
+/**
+ * Fallback duration (seconds) when `video.duration` is unavailable or non-finite:
+ * 4s for chapters 01–04, 5s for chapter 05 (Casas).
+ */
+export function getFallbackDurationSec(slideIndex: number): number {
+  return slideIndex === 4 ? 5 : 4;
+}
+
+export function resolveVideoDurationSec(rawDuration: number, slideIndex: number): number {
+  if (Number.isFinite(rawDuration) && rawDuration > 0.25) {
+    return rawDuration;
+  }
+  return getFallbackDurationSec(slideIndex);
+}
+
+export function computeVideoProgress(currentTimeSec: number, durationSec: number): number {
+  if (!Number.isFinite(currentTimeSec) || !Number.isFinite(durationSec) || durationSec <= 0) {
+    return 0;
+  }
+  return Math.max(0, Math.min(1, currentTimeSec / durationSec));
+}
+
+export function shouldTriggerOneShotAutoAdvance(params: {
+  hasUserInteracted: boolean;
+  activeIndex: number;
+  totalSlides?: number;
+  isHeroInView: boolean;
+  isTabHidden: boolean;
+  prefersReducedMotion: boolean;
+}): boolean {
+  const total = params.totalSlides ?? MOBILE_HERO_SLIDES.length;
+  return (
+    !params.hasUserInteracted &&
+    params.activeIndex >= 0 &&
+    params.activeIndex < total - 1 &&
+    params.isHeroInView &&
+    !params.isTabHidden &&
+    !params.prefersReducedMotion
+  );
+}
+
+export interface SwipeParallaxState {
+  distance: number;
+  mediaTranslatePct: number;
+  mediaScale: number;
+  copyTranslatePx: number;
+  copyOpacity: number;
+}
+
+/**
+ * Computes zero-black-edge 2.5D parallax transforms for a slide at normalized distance `d`
+ * (`-1` to `1`) from the viewport center.
+ * Because `translate3d(tx%, 0, 0)` shifts each edge by `|tx%|`, the minimum scale guaranteeing
+ * zero exposed edge is `1 + 2 * |tx%| = 1 + 0.28 * |d|`; we add a small overscan margin (`0.30 * |d| + 0.006`)
+ * while keeping exact `scale(1)` at rest (`|d| <= 0.001`).
+ */
+export function computeSwipeParallax(rawDistance: number): SwipeParallaxState {
+  const d = Number.isFinite(rawDistance) ? Math.max(-1, Math.min(1, rawDistance)) : 0;
+  const absD = Math.abs(d);
+  const mediaTranslatePct = absD <= 0.001 ? 0 : d * -14;
+  const mediaScale = absD <= 0.001 ? 1 : 1 + Math.max(absD * 0.04, absD * 0.3 + 0.006);
+  const copyTranslatePx = absD <= 0.001 ? 0 : d * 18;
+  const copyOpacity = Math.max(0.25, 1 - absD * 0.9);
+  return {
+    distance: d,
+    mediaTranslatePct,
+    mediaScale,
+    copyTranslatePx,
+    copyOpacity,
+  };
 }
