@@ -99,17 +99,17 @@ export function ClosingChapter({
       }
     } else {
       if (stageEl) {
-        if (stageEl.getBoundingClientRect().top <= window.innerHeight * 0.96) {
+        if (stageEl.getBoundingClientRect().top <= window.innerHeight * 0.94) {
           stageEl.dataset.revealed = 'true';
         } else {
           stageIo = new IntersectionObserver(
             ([entry]) => {
-              if (entry && (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.96)) {
+              if (entry && (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.94)) {
                 stageEl.dataset.revealed = 'true';
                 stageIo?.disconnect();
               }
             },
-            { rootMargin: '0px 0px 18% 0px', threshold: 0.01 }
+            { rootMargin: '0px 0px -6% 0px', threshold: 0.01 }
           );
           stageIo.observe(stageEl);
         }

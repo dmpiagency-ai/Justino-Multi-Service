@@ -712,24 +712,34 @@
 }
 
 /* Lightweight GPU-only one-shot reveals for editorial white block & closing chapter (0 ongoing scroll scrub overhead) */
-.ed-section .ed-text-in {
+.ed-section .ed-title-in {
   opacity: 0;
-  transform: translate3d(0, 12px, 0);
+  transform: translate3d(0, 10px, 0);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transition:
-    transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 360ms ease-out;
+    transform 540ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 460ms cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+.ed-section .ed-text-in {
+  opacity: 0;
+  transform: translate3d(0, 14px, 0);
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
+  transition:
+    transform 620ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 540ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .ed-section .ed-card-in {
   opacity: 0;
-  transform: translate3d(0, 16px, 0) scale(0.985);
+  transform: translate3d(0, 14px, 0);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transition:
-    transform 460ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 380ms ease-out,
+    transform 660ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 580ms cubic-bezier(0.22, 1, 0.36, 1),
     border-color 220ms ease;
 }
 
@@ -738,14 +748,15 @@
   transform: scaleX(0.08);
   opacity: 0;
   transition:
-    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 300ms ease-out;
+    transform 600ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 420ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
+.ed-section[data-revealed="true"] .ed-title-in,
 .ed-section[data-revealed="true"] .ed-text-in,
 .ed-section[data-revealed="true"] .ed-card-in {
   opacity: 1;
-  transform: translate3d(0, 0, 0) scale(1);
+  transform: translate3d(0, 0, 0);
 }
 
 .ed-section[data-revealed="true"] .ed-bar-wrap {
@@ -756,12 +767,12 @@
 /* Smooth GPU-only section entrance for ClosingChapter (06 / 06) & monumental footer wordmark */
 .closing-stage-reveal {
   opacity: 0;
-  transform: translate3d(0, 18px, 0);
+  transform: translate3d(0, 14px, 0);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transition:
-    transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 420ms ease-out;
+    transform 640ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 560ms cubic-bezier(0.22, 1, 0.36, 1);
 }
 
 .closing-stage-reveal[data-revealed="true"] {
@@ -811,6 +822,7 @@
 }
 
 @media (prefers-reduced-motion: reduce) {
+  .ed-section .ed-title-in,
   .ed-section .ed-text-in,
   .ed-section .ed-card-in,
   .ed-section .ed-bar-wrap,

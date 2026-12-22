@@ -146,7 +146,7 @@ export const EditorialSections = memo(function EditorialSections({
 
     const revealIfInOrAboveViewport = (sec: HTMLElement) => {
       const rect = sec.getBoundingClientRect();
-      if (rect.top <= window.innerHeight * 0.98) {
+      if (rect.top <= window.innerHeight * 0.94) {
         sec.dataset.revealed = 'true';
         return true;
       }
@@ -157,13 +157,13 @@ export const EditorialSections = memo(function EditorialSections({
       (entries) => {
         for (const entry of entries) {
           const target = entry.target as HTMLElement;
-          if (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.98) {
+          if (entry.isIntersecting || entry.boundingClientRect.top <= window.innerHeight * 0.94) {
             target.dataset.revealed = 'true';
             observer.unobserve(target);
           }
         }
       },
-      { rootMargin: '0px 0px 4% 0px', threshold: 0.01 }
+      { rootMargin: '0px 0px -6% 0px', threshold: 0.01 }
     );
 
     sections.forEach((sec) => {
@@ -348,13 +348,13 @@ export const EditorialSections = memo(function EditorialSections({
         id="presenca"
         data-testid="section-presenca"
         data-revealed="false"
-        className="ed-section relative w-full pt-18 pb-12 sm:pt-20 md:pt-24 md:pb-16 scroll-mt-0 overflow-x-clip [contain:layout_style_paint]"
+        className="ed-section relative w-full pt-[92px] pb-12 sm:pt-24 md:pt-28 md:pb-16 scroll-mt-0 overflow-x-clip [contain:layout_style_paint]"
       >
         <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
             {/* Editorial Intro Statement */}
             <div className="lg:col-span-5 flex flex-col justify-between">
-              <div className="ed-text-in flex items-center justify-between gap-3">
+              <div className="ed-title-in flex items-center justify-between gap-3">
                 <p className="font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
                   {PRESENCE_SECTION.kicker}
                 </p>
@@ -369,8 +369,8 @@ export const EditorialSections = memo(function EditorialSections({
               </div>
 
               <h2
-                style={{ transitionDelay: '35ms' }}
-                className="ed-text-in mt-3 font-editorial-display font-medium text-[1.92rem] sm:text-[2.55rem] lg:text-[2.9rem] leading-[1.07] tracking-[-0.032em] antialiased"
+                style={{ transitionDelay: '40ms' }}
+                className="ed-title-in mt-3 font-editorial-display font-medium text-[1.92rem] sm:text-[2.55rem] lg:text-[2.9rem] leading-[1.07] tracking-[-0.032em] antialiased"
               >
                 <span className="block text-[#0D0E10]">
                   Mais segurança e menos risco
@@ -381,7 +381,7 @@ export const EditorialSections = memo(function EditorialSections({
               </h2>
 
               <p
-                style={{ transitionDelay: '70ms' }}
+                style={{ transitionDelay: '110ms' }}
                 className="ed-text-in mt-3.5 lg:mt-4 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.55] text-[#525660] max-w-[44ch] antialiased"
               >
                 {renderAnchorBody(PRESENCE_SECTION.summary, PRESENCE_SUMMARY_ANCHOR, 'light')}
@@ -397,7 +397,7 @@ export const EditorialSections = memo(function EditorialSections({
               {featuredPillar && (
                 <article
                   data-testid="bento-card-01"
-                  style={{ transitionDelay: '80ms' }}
+                  style={{ transitionDelay: '170ms' }}
                   className="ed-card-in col-span-2 rounded-[24px] bg-[#0D0E10] text-[#F8F8F6] p-5 sm:p-6 lg:p-7 flex flex-col justify-between gap-5"
                 >
                   <div className="flex items-center justify-between gap-3">
@@ -439,7 +439,7 @@ export const EditorialSections = memo(function EditorialSections({
                   <article
                     key={pillar.id}
                     data-testid={`bento-card-0${idx + 2}`}
-                    style={{ transitionDelay: `${125 + idx * 45}ms` }}
+                    style={{ transitionDelay: `${250 + idx * 80}ms` }}
                     className={`ed-card-in col-span-1 h-full rounded-[20px] px-4 py-5 sm:p-5 flex flex-col justify-start text-[#0D0E10] ${
                       isStone
                         ? 'bg-[#EAEAE6] border border-[#0D0E10]/6'
@@ -494,12 +494,12 @@ export const EditorialSections = memo(function EditorialSections({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
             {/* Section Title */}
             <div className="lg:col-span-5">
-              <p className="ed-text-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
+              <p className="ed-title-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
                 Como funciona
               </p>
               <h2
-                style={{ transitionDelay: '55ms' }}
-                className="ed-text-in mt-2 font-editorial-display font-medium text-[1.82rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
+                style={{ transitionDelay: '50ms' }}
+                className="ed-title-in mt-2 font-editorial-display font-medium text-[1.82rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
               >
                 <span className="block text-[#0D0E10]">
                   Compra clara e risco reduzido
@@ -545,7 +545,7 @@ export const EditorialSections = memo(function EditorialSections({
                   <li
                     key={step.index}
                     data-timeline-step={idx}
-                    style={{ transitionDelay: `${90 + idx * 65}ms` }}
+                    style={{ transitionDelay: `${110 + idx * 75}ms` }}
                     className={`ed-text-in grid grid-cols-[1.75rem_1fr] gap-x-3 ${
                       isLast ? 'pb-0' : 'pb-7'
                     }`}
@@ -666,12 +666,12 @@ export const EditorialSections = memo(function EditorialSections({
           <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
             {/* Section Title */}
             <div className="lg:col-span-5">
-              <p className="ed-text-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
+              <p className="ed-title-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
                 Dúvidas frequentes
               </p>
               <h2
-                style={{ transitionDelay: '55ms' }}
-                className="ed-text-in mt-2 font-editorial-display font-medium text-[1.85rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
+                style={{ transitionDelay: '50ms' }}
+                className="ed-title-in mt-2 font-editorial-display font-medium text-[1.85rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
               >
                 <span className="block text-[#0D0E10]">
                   Segurança e respostas
@@ -685,7 +685,7 @@ export const EditorialSections = memo(function EditorialSections({
             {/* Hairline Accordion with Active Surface Distinction */}
             <div
               data-testid="faq-accordion"
-              style={{ transitionDelay: '90ms' }}
+              style={{ transitionDelay: '110ms' }}
               className={`ed-text-in lg:col-span-7 ${
                 openFaqIdx === 0 ? '' : 'border-t border-[#0D0E10]/10'
               }`}
