@@ -248,12 +248,6 @@ function pickNearestFrame(
 /** Sub-frame interpolation resolution (crossfade steps between two adjacent film frames). */
 const FRAME_BLEND_STEPS = 48;
 
-function smoothstep(edge0: number, edge1: number, x: number): number {
-  if (edge1 <= edge0) return x >= edge1 ? 1 : 0;
-  const t = Math.max(0, Math.min(1, (x - edge0) / (edge1 - edge0)));
-  return t * t * (3 - 2 * t);
-}
-
 interface PickedFrames {
   source: FrameSource | null;
   frameIdx: number;
@@ -266,12 +260,21 @@ interface PickedFrames {
  * Adaptive sub-frame temporal crossfade between adjacent decoded frames (`i0` -> `i1`)
  * strictly when `0.04 < blend < 0.96`, eliminating frame-by-frame stepping on slow 120Hz drags
  * while snapping cleanly to a single crisp drawImage near integer frames or when disabled.
+ * Writes into `out` when provided to avoid per-frame object allocations inside rAF.
  */
 function pickBlendedFrames(
   runtime: ChapterRuntime,
   localProgress: number,
-  allowBlend: boolean
+  allowBlend: boolean,
+  out?: PickedFrames
 ): PickedFrames {
+  const target: PickedFrames = out ?? {
+    source: null,
+    frameIdx: -1,
+    blendSource: null,
+    blendIdx: -1,
+    blendT: 0,
+  };
   const count = runtime.frameCount;
   if (allowBlend && count > 1 && runtime.frames.length === count) {
     const { i0, i1, blend } = computeSubFrameBlend(localProgress, count);
@@ -281,19 +284,23 @@ function pickBlendedFrames(
       if (a && b) {
         const q = Math.round(blend * FRAME_BLEND_STEPS) / FRAME_BLEND_STEPS;
         if (q > 0.04 && q < 0.96) {
-          return {
-            source: a,
-            frameIdx: i0,
-            blendSource: b,
-            blendIdx: i1,
-            blendT: q,
-          };
+          target.source = a;
+          target.frameIdx = i0;
+          target.blendSource = b;
+          target.blendIdx = i1;
+          target.blendT = q;
+          return target;
         }
       }
     }
   }
   const nearest = pickNearestFrame(runtime, localProgress);
-  return { ...nearest, blendSource: null, blendIdx: -1, blendT: 0 };
+  target.source = nearest.source;
+  target.frameIdx = nearest.frameIdx;
+  target.blendSource = null;
+  target.blendIdx = -1;
+  target.blendT = 0;
+  return target;
 }
 
 function blendSignature(p: PickedFrames): string {
@@ -1309,6 +1316,17 @@ export function ContinuousShowcase({
       syncPresentationLayer(false);
     }
 
+    const perfEnabled =
+      typeof window !== 'undefined' &&
+      new URLSearchParams(window.location.search).get('perf') === '1';
+    let perfHeroSum = 0;
+    let perfHeroCount = 0;
+    let perfHeroMax = 0;
+    let perfTransSum = 0;
+    let perfTransCount = 0;
+    let perfTransMax = 0;
+    let perfLastLogAt = 0;
+
     let logicalW = 1;
     let logicalH = 1;
     let dpr = 1;
@@ -1320,9 +1338,46 @@ export function ContinuousShowcase({
     let cachedTransRightScrim: CanvasGradient | null = null;
     let cachedDesktopScrimW = 0;
 
-    // Resize-cached cover & mobile portrait base geometry (avoids recomputing cover math every frame)
+    // Resize-cached cover & mobile portrait base geometry (zero per-frame string keys on mobile)
     const baseCoverRectCache = new Map<string, CoverDrawRect>();
-    const baseMobilePortraitCache = new Map<string, CoverDrawRect>();
+    interface MobileBaseRectEntry {
+      srcW: number;
+      srcH: number;
+      rect: CoverDrawRect;
+    }
+    interface MobileFeatherEntry {
+      y: number;
+      h: number;
+      topFeather: number;
+      botFeather: number;
+      botStart: number;
+      topGrad: CanvasGradient;
+      botGrad: CanvasGradient;
+    }
+    const mobileBaseRectByChapter: Partial<Record<MediaChapterId, MobileBaseRectEntry>> = {};
+    const mobileFeatherByChapter: Partial<Record<MediaChapterId, MobileFeatherEntry>> = {};
+
+    // Reusable frame-pick buffers (zero per-frame object allocation in rAF)
+    const fromPickBuf: PickedFrames = { source: null, frameIdx: -1, blendSource: null, blendIdx: -1, blendT: 0 };
+    const toPickBuf: PickedFrames = { source: null, frameIdx: -1, blendSource: null, blendIdx: -1, blendT: 0 };
+    const singlePickBuf: PickedFrames = { source: null, frameIdx: -1, blendSource: null, blendIdx: -1, blendT: 0 };
+
+    // Numeric dirty-signature cache for mobile (eliminates per-frame string concatenation)
+    let mobSigValid = false;
+    let mobSigIsTrans = false;
+    let mobSigFromIdx = -1;
+    let mobSigToIdx = -1;
+    let mobSigTransStep = -1;
+    let mobSigFromFrame = -1;
+    let mobSigFromBlend = -1;
+    let mobSigFromRev = -1;
+    let mobSigToFrame = -1;
+    let mobSigToBlend = -1;
+    let mobSigToRev = -1;
+    let mobSigCurtainStep = -1;
+    let mobSigCasasStep = -1;
+    let lastGlowFromAlphaQ = -1;
+    let lastGlowToAlphaQ = -1;
 
     // Cached desktop non-composite 4-edge feather gradients (eliminates 480 CanvasGradient allocs/s at 120Hz)
     let cachedDesktopEdgeKey = '';
@@ -1331,17 +1386,23 @@ export function ContinuousShowcase({
     let cachedDesktopTopFade: CanvasGradient | null = null;
     let cachedDesktopBotFade: CanvasGradient | null = null;
 
+    let cachedCarMaskBottom = -1;
+    let cachedCarMaskLogicalH = -1;
+    let cachedMobileCarTopMask: CanvasGradient | null = null;
+
     const syncSize = (force = false) => {
       const rect = stageEl.getBoundingClientRect();
       const nextW = Math.max(1, Math.round(rect.width));
       const nextH = Math.max(1, Math.round(rect.height));
-      // Cap backing-store pixel dimensions at ~3200x1800 (~1.4x native 1280px source height)
-      // so 4K/5K monitors @ 2x DPR avoid 15-megapixel texture uploads and run 120/144fps cleanly.
+      const isMobViewport = nextW < 1024;
+      // Mobile Native Touch Mode caps canvas DPR at 1.15 (closely matching 540x960 WebP frames,
+      // cutting GPU fillrate by ~55% vs 1.5x+); desktop preserves up to 2x within ~3200x1800 budget.
       const pixelBudgetDpr = Math.max(1, Math.min(3200 / nextW, 1800 / nextH));
+      const viewportDprCap = isMobViewport ? 1.15 : 2;
       const nextDpr = Math.min(
         window.devicePixelRatio || 1,
         dynamicDprCeiling,
-        2,
+        viewportDprCap,
         pixelBudgetDpr
       );
       // Skip sub-2px mobile address-bar jitter to avoid expensive GPU backing-store reallocations
@@ -1369,7 +1430,16 @@ export function ContinuousShowcase({
       cachedDesktopScrimW = 0;
       cachedDesktopEdgeKey = '';
       baseCoverRectCache.clear();
-      baseMobilePortraitCache.clear();
+      for (const key of Object.keys(mobileBaseRectByChapter) as MediaChapterId[]) {
+        delete mobileBaseRectByChapter[key];
+      }
+      for (const key of Object.keys(mobileFeatherByChapter) as MediaChapterId[]) {
+        delete mobileFeatherByChapter[key];
+      }
+      cachedCarMaskBottom = -1;
+      cachedCarMaskLogicalH = -1;
+      cachedMobileCarTopMask = null;
+      mobSigValid = false;
 
       a.needsDraw = true;
       a.forceCanvasDraw = true;
@@ -1390,8 +1460,7 @@ export function ContinuousShowcase({
 
     window.addEventListener('pointermove', handlePointerMove, { passive: true });
 
-    // Single reusable offscreen scratch canvas fixed to source dimensions (zero per-frame canvas
-    // resizing during desktop & mobile transitions) + cached feather gradients for 0-GC rendering.
+    // Single reusable offscreen scratch canvas for desktop transitions only (unused on mobile Native Touch Mode)
     const scratchCanvas = document.createElement('canvas');
     const scratchCtx = scratchCanvas.getContext('2d');
     let scratchMaskW = 0;
@@ -1400,17 +1469,6 @@ export function ContinuousShowcase({
     let cachedScratchVMaskStd: CanvasGradient | null = null;
     let cachedScratchVMaskCar: CanvasGradient | null = null;
     let cachedScratchVMaskImoveis: CanvasGradient | null = null;
-    let cachedScratchMobileHLeft: CanvasGradient | null = null;
-    let cachedScratchMobileHRight: CanvasGradient | null = null;
-    let cachedScratchMobileVMaskStd: CanvasGradient | null = null;
-    let cachedScratchMobileVMaskCar: CanvasGradient | null = null;
-
-    let cachedMobileGradKey = '';
-    let cachedMobileTopGrad: CanvasGradient | null = null;
-    let cachedMobileBotGrad: CanvasGradient | null = null;
-    let cachedCarMaskKey = '';
-    let cachedCarMaskBottom = 0;
-    let cachedMobileCarTopMask: CanvasGradient | null = null;
 
     const drawMobileCarTopMask = (
       targetCtx: CanvasRenderingContext2D,
@@ -1418,10 +1476,13 @@ export function ContinuousShowcase({
       drawH: number
     ) => {
       const maskBottom = Math.max(Math.round(logicalH * 0.24), Math.round(drawY + drawH * 0.26));
-      const key = `${maskBottom}:${logicalH}`;
-      if (key !== cachedCarMaskKey || !cachedMobileCarTopMask) {
-        cachedCarMaskKey = key;
+      if (
+        maskBottom !== cachedCarMaskBottom ||
+        logicalH !== cachedCarMaskLogicalH ||
+        !cachedMobileCarTopMask
+      ) {
         cachedCarMaskBottom = maskBottom;
+        cachedCarMaskLogicalH = logicalH;
         cachedMobileCarTopMask = targetCtx.createLinearGradient(0, 0, 0, maskBottom);
         cachedMobileCarTopMask.addColorStop(0, '#0D0E10');
         cachedMobileCarTopMask.addColorStop(0.62, 'rgba(13, 14, 16, 0.88)');
@@ -1463,28 +1524,6 @@ export function ContinuousShowcase({
         cachedScratchVMaskImoveis.addColorStop(0.16, 'rgba(0,0,0,1)');
         cachedScratchVMaskImoveis.addColorStop(0.76, 'rgba(0,0,0,1)');
         cachedScratchVMaskImoveis.addColorStop(1, 'rgba(0,0,0,0)');
-
-        // Continuous source-over lateral studio vignettes (modulated by globalAlpha = maskStrength; NEVER on destination-in)
-        cachedScratchMobileHLeft = scratchCtx.createLinearGradient(0, 0, sw * 0.14, 0);
-        cachedScratchMobileHLeft.addColorStop(0, '#0D0E10');
-        cachedScratchMobileHLeft.addColorStop(1, 'rgba(13, 14, 16, 0)');
-
-        cachedScratchMobileHRight = scratchCtx.createLinearGradient(sw * 0.86, 0, sw, 0);
-        cachedScratchMobileHRight.addColorStop(0, 'rgba(13, 14, 16, 0)');
-        cachedScratchMobileHRight.addColorStop(1, '#0D0E10');
-
-        // Mobile portrait vertical destination-in masks with exact stop parity to settled top (12%/20%) & bottom (14%) feathers
-        cachedScratchMobileVMaskStd = scratchCtx.createLinearGradient(0, 0, 0, sh);
-        cachedScratchMobileVMaskStd.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchMobileVMaskStd.addColorStop(0.12, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskStd.addColorStop(0.86, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskStd.addColorStop(1, 'rgba(0,0,0,0)');
-
-        cachedScratchMobileVMaskCar = scratchCtx.createLinearGradient(0, 0, 0, sh);
-        cachedScratchMobileVMaskCar.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchMobileVMaskCar.addColorStop(0.2, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskCar.addColorStop(0.86, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskCar.addColorStop(1, 'rgba(0,0,0,0)');
       } else {
         scratchCtx.clearRect(0, 0, sw, sh);
       }
@@ -1629,145 +1668,57 @@ export function ContinuousShowcase({
           }
         }
       } else if (!isDesktop && srcRatio < 0.85) {
-        // Unified mobile/tablet portrait framing across all 5 hero chapters:
-        // base rect cached per (chapterId, srcW, srcH) on resize; only dynamic scale/offset applied per frame.
+        // Native Mobile Touch Mode: direct opaque source-over draw on main canvas with integer coords.
+        // Zero scratchCanvas, zero destination-in, zero rotation/lateral offsetX, zero per-frame gradient/string allocs.
         const casasScale = casasMotion ? casasMotion.scale : 1;
         const casasParallaxY = casasMotion ? casasMotion.parallaxY : 0;
-        const framing = MOBILE_PORTRAIT_FRAMING[chapterId];
-        const cacheKey = `${chapterId}:${srcW}x${srcH}`;
-        let baseRect = baseMobilePortraitCache.get(cacheKey);
-        if (!baseRect) {
-          baseRect = computeMobilePortraitDrawRect(srcW, srcH, logicalW, logicalH, {
-            scale: 1,
-            verticalBias: framing.verticalBias,
-            liftRatio: framing.liftRatio,
-          });
-          baseMobilePortraitCache.set(cacheKey, baseRect);
+        let baseEntry = mobileBaseRectByChapter[chapterId];
+        if (!baseEntry || baseEntry.srcW !== srcW || baseEntry.srcH !== srcH) {
+          const framing = MOBILE_PORTRAIT_FRAMING[chapterId];
+          baseEntry = {
+            srcW,
+            srcH,
+            rect: computeMobilePortraitDrawRect(srcW, srcH, logicalW, logicalH, {
+              scale: 1,
+              verticalBias: framing.verticalBias,
+              liftRatio: framing.liftRatio,
+            }),
+          };
+          mobileBaseRectByChapter[chapterId] = baseEntry;
         }
+        const baseRect = baseEntry.rect;
         const safeScale = (reducedMotion ? 1 : Math.max(0.84, extraScale)) * casasScale;
-        const drawW = baseRect.dw * safeScale;
-        const drawH = baseRect.dh * safeScale;
-        const drawX = baseRect.dx - (drawW - baseRect.dw) * 0.5 + extraOffsetX;
-        const drawY = baseRect.dy - (drawH - baseRect.dh) * 0.5 + casasParallaxY + extraOffsetY;
+        const drawW = Math.round(baseRect.dw * safeScale);
+        const drawH = Math.round(baseRect.dh * safeScale);
+        const drawX = Math.round(baseRect.dx - (drawW - baseRect.dw) * 0.5);
+        const drawY = Math.round(baseRect.dy - (drawH - baseRect.dh) * 0.5 + casasParallaxY + extraOffsetY);
 
-        if ((isCompositePass || extraRotateRad !== 0) && scratchCtx) {
-          // Alpha-feather vertically in local source space BEFORE rotation/compositing,
-          // and apply continuous source-over lateral studio vignette (0 -> 1) so micro-tremors
-          // never trigger binary edge snaps while keeping the center 100% untouched.
-          const sw = Math.max(2, srcW);
-          const sh = Math.max(2, srcH);
-          ensureScratchMasks(sw, sh);
+        blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, drawW, drawH);
 
-          scratchCtx.save();
-          scratchCtx.globalCompositeOperation = 'source-over';
-          scratchCtx.globalAlpha = 1;
-          scratchCtx.imageSmoothingEnabled = true;
-          scratchCtx.imageSmoothingQuality = dynamicSmoothing;
-          blitBlended(scratchCtx, source, blendSource, blendT, 0, 0, sw, sh);
-
-          const insetPx = Math.max(0, drawX, logicalW - (drawX + drawW));
-          const rotStrength = smoothstep(0.0005, 0.012, Math.abs(extraRotateRad));
-          const insetStrength = smoothstep(0, 20, insetPx);
-          const maskStrength = Math.max(rotStrength, insetStrength);
-          if (
-            maskStrength > 0.001 &&
-            cachedScratchMobileHLeft &&
-            cachedScratchMobileHRight &&
-            scratchMaskW === sw &&
-            scratchMaskH === sh
-          ) {
-            scratchCtx.save();
-            scratchCtx.globalCompositeOperation = 'source-over';
-            scratchCtx.globalAlpha = maskStrength;
-            const sideW = Math.ceil(sw * 0.14) + 2;
-            scratchCtx.fillStyle = cachedScratchMobileHLeft;
-            scratchCtx.fillRect(0, 0, sideW, sh);
-            scratchCtx.fillStyle = cachedScratchMobileHRight;
-            scratchCtx.fillRect(sw - sideW, 0, sideW, sh);
-            scratchCtx.restore();
-          }
-
-          scratchCtx.globalCompositeOperation = 'destination-in';
-          scratchCtx.globalAlpha = 1;
-          const vMask =
-            chapterId === 'viaturas' ? cachedScratchMobileVMaskCar : cachedScratchMobileVMaskStd;
-          if (vMask) {
-            scratchCtx.fillStyle = vMask;
-            scratchCtx.fillRect(0, 0, sw, sh);
-          }
-          scratchCtx.restore();
-
-          targetCtx.save();
-          if (extraRotateRad !== 0) {
-            const cx = drawX + drawW * 0.5;
-            const cy = drawY + drawH * 0.5;
-            targetCtx.translate(cx, cy);
-            targetCtx.rotate(extraRotateRad);
-            targetCtx.drawImage(scratchCanvas, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
-          } else {
-            targetCtx.drawImage(scratchCanvas, drawX, drawY, drawW, drawH);
-          }
-          targetCtx.restore();
-
-          // Apply the exact same top studio mask for Viaturas (scaled automatically by targetCtx.globalAlpha = inAlpha/outAlpha)
-          if (chapterId === 'viaturas') {
-            drawMobileCarTopMask(targetCtx, drawY, drawH);
-          }
-        } else {
-          blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, drawW, drawH);
-
-          // Continuous lateral studio vignette when frame is inset from viewport edges (zero binary snap)
-          const insetPx = Math.max(0, drawX, logicalW - (drawX + drawW));
-          const insetStrength = smoothstep(0, 20, insetPx);
-          if (insetStrength > 0.001) {
-            const sideFeather = Math.max(40, drawW * 0.14);
-            const prevAlpha = targetCtx.globalAlpha;
-            targetCtx.globalAlpha = prevAlpha * insetStrength;
-            if (drawX > 0) {
-              const leftGrad = targetCtx.createLinearGradient(drawX - 4, 0, drawX + sideFeather, 0);
-              leftGrad.addColorStop(0, '#0D0E10');
-              leftGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
-              targetCtx.fillStyle = leftGrad;
-              targetCtx.fillRect(drawX - 4, drawY - 4, sideFeather + 4, drawH + 8);
-            }
-            if (drawX + drawW < logicalW) {
-              const rightStart = drawX + drawW - sideFeather;
-              const rightGrad = targetCtx.createLinearGradient(rightStart, 0, drawX + drawW + 4, 0);
-              rightGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
-              rightGrad.addColorStop(1, '#0D0E10');
-              targetCtx.fillStyle = rightGrad;
-              targetCtx.fillRect(rightStart, drawY - 4, sideFeather + 4, drawH + 8);
-            }
-            targetCtx.globalAlpha = prevAlpha;
-          }
-
-          const topFeather = Math.max(48, drawH * (chapterId === 'viaturas' ? 0.2 : 0.12));
-          const botFeather = Math.max(58, drawH * 0.14);
+        // Per-chapter cached top/bottom studio feathers (recomputed only if drawY/drawH changes)
+        let feather = mobileFeatherByChapter[chapterId];
+        if (!feather || feather.y !== drawY || feather.h !== drawH) {
+          const topFeather = Math.round(Math.max(48, drawH * (chapterId === 'viaturas' ? 0.2 : 0.12)));
+          const botFeather = Math.round(Math.max(58, drawH * 0.14));
           const botStart = drawY + drawH - botFeather;
-          const gradKey = `${chapterId}:${Math.round(drawY)}:${Math.round(drawH)}:${logicalH}`;
+          const topGrad = targetCtx.createLinearGradient(0, drawY - 4, 0, drawY + topFeather);
+          topGrad.addColorStop(0, '#0D0E10');
+          topGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          const botGrad = targetCtx.createLinearGradient(0, botStart, 0, drawY + drawH + 4);
+          botGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
+          botGrad.addColorStop(1, '#0D0E10');
+          feather = { y: drawY, h: drawH, topFeather, botFeather, botStart, topGrad, botGrad };
+          mobileFeatherByChapter[chapterId] = feather;
+        }
 
-          if (gradKey !== cachedMobileGradKey) {
-            cachedMobileGradKey = gradKey;
-            cachedMobileTopGrad = targetCtx.createLinearGradient(0, drawY - 4, 0, drawY + topFeather);
-            cachedMobileTopGrad.addColorStop(0, '#0D0E10');
-            cachedMobileTopGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
+        targetCtx.fillStyle = feather.topGrad;
+        targetCtx.fillRect(drawX - 4, drawY - 4, drawW + 8, feather.topFeather + 4);
+        targetCtx.fillStyle = feather.botGrad;
+        targetCtx.fillRect(drawX - 4, feather.botStart, drawW + 8, feather.botFeather + 4);
 
-            cachedMobileBotGrad = targetCtx.createLinearGradient(0, botStart, 0, drawY + drawH + 4);
-            cachedMobileBotGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
-            cachedMobileBotGrad.addColorStop(1, '#0D0E10');
-          }
-
-          if (cachedMobileTopGrad) {
-            targetCtx.fillStyle = cachedMobileTopGrad;
-            targetCtx.fillRect(drawX - 4, drawY - 4, drawW + 8, topFeather + 4);
-          }
-          if (cachedMobileBotGrad) {
-            targetCtx.fillStyle = cachedMobileBotGrad;
-            targetCtx.fillRect(drawX - 4, botStart, drawW + 8, botFeather + 4);
-          }
-          if (chapterId === 'viaturas') {
-            drawMobileCarTopMask(targetCtx, drawY, drawH);
-          }
+        // Consistent top contrast mask for 02 Viaturas (scaled by targetCtx.globalAlpha during crossfade -> 1 settled)
+        if (chapterId === 'viaturas') {
+          drawMobileCarTopMask(targetCtx, drawY, drawH);
         }
       } else {
         const dollyZoom = hasFrames ? 1.0 : 1.02 + localProgress * 0.05;
@@ -1921,7 +1872,7 @@ export function ContinuousShowcase({
       const trans = !reducedMotion ? story.activeTransition : null;
       lastFrameInTransition = trans !== null;
 
-      // Crossfade dual ambient glow layers directly inside rAF (synchronized to trans.outAlpha/inAlpha; zero hue snap)
+      // Crossfade dual ambient glow layers directly inside rAF (zero hue snap, zero redundant style writes)
       const glowFromEl = ambientGlowFromRef.current;
       const glowToEl = ambientGlowToRef.current;
       if (glowFromEl && glowToEl) {
@@ -1936,63 +1887,144 @@ export function ContinuousShowcase({
             a.lastGlowToBg = toBg;
             glowToEl.style.background = toBg;
           }
-          writeStyle(glowFromEl, 'opacity', trans.outAlpha.toFixed(3));
-          writeStyle(glowToEl, 'opacity', trans.inAlpha.toFixed(3));
+          const fromAlpha = isDesktop ? trans.outAlpha : 1 - trans.progress;
+          const toAlpha = isDesktop ? trans.inAlpha : trans.progress;
+          const fromQ = Math.round(fromAlpha * 1000);
+          const toQ = Math.round(toAlpha * 1000);
+          if (fromQ !== lastGlowFromAlphaQ) {
+            lastGlowFromAlphaQ = fromQ;
+            glowFromEl.style.opacity = (fromQ / 1000).toString();
+          }
+          if (toQ !== lastGlowToAlphaQ) {
+            lastGlowToAlphaQ = toQ;
+            glowToEl.style.opacity = (toQ / 1000).toString();
+          }
         } else {
           const settledBg = AMBIENT_GLOWS[MEDIA_CHAPTERS[story.activeIndex].ambientHue];
           if (a.lastGlowFromBg !== settledBg) {
             a.lastGlowFromBg = settledBg;
             glowFromEl.style.background = settledBg;
           }
-          writeStyle(glowFromEl, 'opacity', '1');
-          writeStyle(glowToEl, 'opacity', '0');
+          if (lastGlowFromAlphaQ !== 1000) {
+            lastGlowFromAlphaQ = 1000;
+            glowFromEl.style.opacity = '1';
+          }
+          if (lastGlowToAlphaQ !== 0) {
+            lastGlowToAlphaQ = 0;
+            glowToEl.style.opacity = '0';
+          }
         }
       }
-
-      const parallaxSig =
-        isDesktop && !reducedMotion
-          ? `${Math.round(a.smoothMouseX * 40)},${Math.round(a.smoothMouseY * 40)}`
-          : '0';
 
       // Synchronize Casas exit choreography strictly with the rising white #F8F8F6 editorial sheet
       // (zero premature fadeout while #presenca is still below the viewport!)
       const cP = a.currentCurtainProgress;
-      const isViewportMobile = logicalW < 1024;
+      const isViewportMobile = !isDesktop;
       const curtainExit = computeShowcaseExitCurtainState(cP, reducedMotion, isViewportMobile);
       // Sub-frame crossfade active on both desktop & mobile (guarded by real CPU draw-time average on mobile)
       const allowBlendNow = dynamicBlend && !reducedMotion;
 
-      let canvasSignature = '';
-      if (trans) {
-        const fromRt = runtimesRef.current[trans.fromIndex];
-        const toRt = runtimesRef.current[trans.toIndex];
-        const fromPicked = pickBlendedFrames(
-          fromRt,
-          story.chapters[trans.fromIndex].localProgress,
-          allowBlendNow
-        );
-        const toPicked = pickBlendedFrames(
-          toRt,
-          story.chapters[trans.toIndex].localProgress,
-          allowBlendNow
-        );
-        const transQuant = 1000;
-        canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * transQuant)}|${trans.fromIndex}:${blendSignature(fromPicked)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPicked)}:${toRt.decodeRevision}@${parallaxSig}`;
+      let shouldDrawCanvas = a.forceCanvasDraw;
+
+      if (isViewportMobile) {
+        // Zero-allocation numeric dirty signature on mobile
+        if (trans) {
+          const fromRt = runtimesRef.current[trans.fromIndex];
+          const toRt = runtimesRef.current[trans.toIndex];
+          pickBlendedFrames(fromRt, story.chapters[trans.fromIndex].localProgress, allowBlendNow, fromPickBuf);
+          pickBlendedFrames(toRt, story.chapters[trans.toIndex].localProgress, allowBlendNow, toPickBuf);
+          const transStep = Math.round(trans.progress * 1000);
+          const fromBlendQ = fromPickBuf.blendSource ? Math.round(fromPickBuf.blendT * FRAME_BLEND_STEPS) : -1;
+          const toBlendQ = toPickBuf.blendSource ? Math.round(toPickBuf.blendT * FRAME_BLEND_STEPS) : -1;
+          if (
+            !mobSigValid ||
+            !mobSigIsTrans ||
+            mobSigFromIdx !== trans.fromIndex ||
+            mobSigToIdx !== trans.toIndex ||
+            mobSigTransStep !== transStep ||
+            mobSigFromFrame !== fromPickBuf.frameIdx ||
+            mobSigFromBlend !== fromBlendQ ||
+            mobSigFromRev !== fromRt.decodeRevision ||
+            mobSigToFrame !== toPickBuf.frameIdx ||
+            mobSigToBlend !== toBlendQ ||
+            mobSigToRev !== toRt.decodeRevision
+          ) {
+            shouldDrawCanvas = true;
+            mobSigValid = true;
+            mobSigIsTrans = true;
+            mobSigFromIdx = trans.fromIndex;
+            mobSigToIdx = trans.toIndex;
+            mobSigTransStep = transStep;
+            mobSigFromFrame = fromPickBuf.frameIdx;
+            mobSigFromBlend = fromBlendQ;
+            mobSigFromRev = fromRt.decodeRevision;
+            mobSigToFrame = toPickBuf.frameIdx;
+            mobSigToBlend = toBlendQ;
+            mobSigToRev = toRt.decodeRevision;
+            mobSigCurtainStep = -1;
+            mobSigCasasStep = -1;
+          }
+        } else {
+          const idx = story.activeIndex;
+          const rt = runtimesRef.current[idx];
+          pickBlendedFrames(rt, liveLocalP, allowBlendNow, singlePickBuf);
+          const blendQ = singlePickBuf.blendSource ? Math.round(singlePickBuf.blendT * FRAME_BLEND_STEPS) : -1;
+          const curtainStep = cP > 0.001 ? Math.round(cP * 160) : 0;
+          const casasStep =
+            MEDIA_CHAPTERS[idx]?.id === 'imoveis' && !reducedMotion ? Math.round(liveLocalP * 140) : 0;
+          if (
+            !mobSigValid ||
+            mobSigIsTrans ||
+            mobSigFromIdx !== idx ||
+            mobSigFromFrame !== singlePickBuf.frameIdx ||
+            mobSigFromBlend !== blendQ ||
+            mobSigFromRev !== rt.decodeRevision ||
+            mobSigCurtainStep !== curtainStep ||
+            mobSigCasasStep !== casasStep
+          ) {
+            shouldDrawCanvas = true;
+            mobSigValid = true;
+            mobSigIsTrans = false;
+            mobSigFromIdx = idx;
+            mobSigToIdx = -1;
+            mobSigTransStep = -1;
+            mobSigFromFrame = singlePickBuf.frameIdx;
+            mobSigFromBlend = blendQ;
+            mobSigFromRev = rt.decodeRevision;
+            mobSigCurtainStep = curtainStep;
+            mobSigCasasStep = casasStep;
+          }
+        }
       } else {
-        const idx = story.activeIndex;
-        const rt = runtimesRef.current[idx];
-        const picked = pickBlendedFrames(rt, liveLocalP, allowBlendNow);
-        const curtainSig = cP > 0.001 ? `:X${Math.round(cP * (isViewportMobile ? 160 : 200))}` : '';
-        const casasSig =
-          MEDIA_CHAPTERS[idx]?.id === 'imoveis' && !reducedMotion
-            ? `:C${Math.round(liveLocalP * (isViewportMobile ? 140 : 180))}`
-            : '';
-        canvasSignature = `S:${idx}:${blendSignature(picked)}:${rt.decodeRevision}${casasSig}${curtainSig}@${parallaxSig}`;
+        const parallaxSig = !reducedMotion
+          ? `${Math.round(a.smoothMouseX * 40)},${Math.round(a.smoothMouseY * 40)}`
+          : '0';
+        let canvasSignature = '';
+        if (trans) {
+          const fromRt = runtimesRef.current[trans.fromIndex];
+          const toRt = runtimesRef.current[trans.toIndex];
+          pickBlendedFrames(fromRt, story.chapters[trans.fromIndex].localProgress, allowBlendNow, fromPickBuf);
+          pickBlendedFrames(toRt, story.chapters[trans.toIndex].localProgress, allowBlendNow, toPickBuf);
+          canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * 1000)}|${trans.fromIndex}:${blendSignature(fromPickBuf)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPickBuf)}:${toRt.decodeRevision}@${parallaxSig}`;
+        } else {
+          const idx = story.activeIndex;
+          const rt = runtimesRef.current[idx];
+          pickBlendedFrames(rt, liveLocalP, allowBlendNow, singlePickBuf);
+          const curtainSig = cP > 0.001 ? `:X${Math.round(cP * 200)}` : '';
+          const casasSig =
+            MEDIA_CHAPTERS[idx]?.id === 'imoveis' && !reducedMotion
+              ? `:C${Math.round(liveLocalP * 180)}`
+              : '';
+          canvasSignature = `S:${idx}:${blendSignature(singlePickBuf)}:${rt.decodeRevision}${casasSig}${curtainSig}@${parallaxSig}`;
+        }
+        if (canvasSignature !== a.lastCanvasSignature) {
+          shouldDrawCanvas = true;
+          a.lastCanvasSignature = canvasSignature;
+        }
       }
 
-      if (a.forceCanvasDraw || canvasSignature !== a.lastCanvasSignature) {
+      if (shouldDrawCanvas) {
         a.forceCanvasDraw = false;
-        a.lastCanvasSignature = canvasSignature;
 
         ctx.save();
         ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
@@ -2004,103 +2036,150 @@ export function ContinuousShowcase({
           const toCh = story.chapters[trans.toIndex];
           const fromRt = runtimesRef.current[trans.fromIndex];
           const toRt = runtimesRef.current[trans.toIndex];
-          const fromPicked = pickBlendedFrames(fromRt, fromCh.localProgress, allowBlendNow);
-          const toPicked = pickBlendedFrames(toRt, toCh.localProgress, allowBlendNow);
 
-          const vec = computeMatchCutVectors(
-            trans.kind,
-            trans.progress,
-            logicalW,
-            logicalH,
-            isDesktop
-          );
-
-          const useDualComposite = trans.outAlpha > 0.002 && trans.inAlpha > 0.002;
-
-          // 1. Outgoing scene stays in live motion while executing its unique chapter exit
-          if (fromPicked.source && trans.outAlpha > 0.002) {
-            ctx.save();
-            ctx.globalAlpha = trans.outAlpha;
-            drawSourceOnContext(
-              ctx,
-              MEDIA_CHAPTERS[trans.fromIndex].id,
-              fromPicked.source,
-              fromCh.localProgress,
-              vec.outScale,
-              fromRt.frameCount > 0,
-              vec.outOffsetX,
-              vec.outOffsetY,
-              useDualComposite || Math.abs(vec.outRotateRad) > 0.001,
-              vec.outRotateRad,
-              fromPicked.blendSource,
-              fromPicked.blendT
-            );
-            ctx.restore();
-          }
-
-          // 2. Incoming scene is already alive and inherits exact camera momentum (zero hard clip cut!)
-          if (toPicked.source && trans.inAlpha > 0.002) {
-            ctx.save();
-            ctx.globalAlpha = trans.inAlpha;
-            drawSourceOnContext(
-              ctx,
-              MEDIA_CHAPTERS[trans.toIndex].id,
-              toPicked.source,
-              toCh.localProgress,
-              vec.inScale,
-              toRt.frameCount > 0,
-              vec.inOffsetX,
-              vec.inOffsetY,
-              useDualComposite || Math.abs(vec.inRotateRad) > 0.001,
-              vec.inRotateRad,
-              toPicked.blendSource,
-              toPicked.blendT
-            );
-            ctx.restore();
-          }
-
-          // 3. On desktop, modulate editorial scrim smoothly by midpointPeak (zero brightness snap at boundary start/end!)
-          if (isDesktop && trans.midpointPeak > 0.01) {
-            if (!cachedTransLeftScrim || !cachedTransRightScrim || cachedDesktopScrimW !== logicalW) {
-              cachedDesktopScrimW = logicalW;
-              cachedTransLeftScrim = ctx.createLinearGradient(0, 0, logicalW * 0.62, 0);
-              cachedTransLeftScrim.addColorStop(0, '#0D0E10');
-              cachedTransLeftScrim.addColorStop(0.58, 'rgba(13, 14, 16, 0.82)');
-              cachedTransLeftScrim.addColorStop(1, 'rgba(13, 14, 16, 0)');
-
-              cachedTransRightScrim = ctx.createLinearGradient(logicalW * 0.84, 0, logicalW, 0);
-              cachedTransRightScrim.addColorStop(0, 'rgba(13, 14, 16, 0)');
-              cachedTransRightScrim.addColorStop(1, '#0D0E10');
+          if (isViewportMobile) {
+            // Native Mobile Touch Mode transition:
+            // Outgoing scene stays solid (alpha = 1) with a gentle flat #0D0E10 dim;
+            // Incoming scene crossfades cleanly 0 -> 1 via source-over globalAlpha directly on main canvas.
+            // Zero scratchCanvas, zero destination-in, zero rotation/offsetX, zero drawMatchCutAtmosphere.
+            const fadeT = trans.progress;
+            if (fromPickBuf.source && fadeT < 0.998) {
+              ctx.globalAlpha = 1;
+              drawSourceOnContext(
+                ctx,
+                MEDIA_CHAPTERS[trans.fromIndex].id,
+                fromPickBuf.source,
+                fromCh.localProgress,
+                1,
+                fromRt.frameCount > 0,
+                0,
+                0,
+                false,
+                0,
+                fromPickBuf.blendSource,
+                fromPickBuf.blendT
+              );
+              if (fadeT > 0.002) {
+                ctx.globalAlpha = fadeT * 0.22;
+                ctx.fillStyle = '#0D0E10';
+                ctx.fillRect(0, 0, logicalW, logicalH);
+              }
             }
-            ctx.save();
-            ctx.globalAlpha = trans.midpointPeak;
-            ctx.fillStyle = cachedTransLeftScrim;
-            ctx.fillRect(0, 0, logicalW * 0.64, logicalH);
-            ctx.fillStyle = cachedTransRightScrim;
-            ctx.fillRect(logicalW * 0.84, 0, logicalW * 0.16, logicalH);
-            ctx.restore();
-          }
 
-          // 4. Signature optical atmosphere (orbital arc / headlight sweep / velvet depth bloom)
-          drawMatchCutAtmosphere(
-            ctx,
-            trans.kind,
-            trans.progress,
-            vec.bridgeRgba,
-            trans.midpointPeak,
-            logicalW,
-            logicalH,
-            isDesktop
-          );
+            if (toPickBuf.source && fadeT > 0.002) {
+              ctx.globalAlpha = fadeT;
+              drawSourceOnContext(
+                ctx,
+                MEDIA_CHAPTERS[trans.toIndex].id,
+                toPickBuf.source,
+                toCh.localProgress,
+                1,
+                toRt.frameCount > 0,
+                0,
+                0,
+                false,
+                0,
+                toPickBuf.blendSource,
+                toPickBuf.blendT
+              );
+            }
+            ctx.globalAlpha = 1;
+          } else {
+            const vec = computeMatchCutVectors(
+              trans.kind,
+              trans.progress,
+              logicalW,
+              logicalH,
+              true
+            );
+
+            const useDualComposite = trans.outAlpha > 0.002 && trans.inAlpha > 0.002;
+
+            // 1. Outgoing scene stays in live motion while executing its unique chapter exit
+            if (fromPickBuf.source && trans.outAlpha > 0.002) {
+              ctx.save();
+              ctx.globalAlpha = trans.outAlpha;
+              drawSourceOnContext(
+                ctx,
+                MEDIA_CHAPTERS[trans.fromIndex].id,
+                fromPickBuf.source,
+                fromCh.localProgress,
+                vec.outScale,
+                fromRt.frameCount > 0,
+                vec.outOffsetX,
+                vec.outOffsetY,
+                useDualComposite || Math.abs(vec.outRotateRad) > 0.001,
+                vec.outRotateRad,
+                fromPickBuf.blendSource,
+                fromPickBuf.blendT
+              );
+              ctx.restore();
+            }
+
+            // 2. Incoming scene is already alive and inherits exact camera momentum (zero hard clip cut!)
+            if (toPickBuf.source && trans.inAlpha > 0.002) {
+              ctx.save();
+              ctx.globalAlpha = trans.inAlpha;
+              drawSourceOnContext(
+                ctx,
+                MEDIA_CHAPTERS[trans.toIndex].id,
+                toPickBuf.source,
+                toCh.localProgress,
+                vec.inScale,
+                toRt.frameCount > 0,
+                vec.inOffsetX,
+                vec.inOffsetY,
+                useDualComposite || Math.abs(vec.inRotateRad) > 0.001,
+                vec.inRotateRad,
+                toPickBuf.blendSource,
+                toPickBuf.blendT
+              );
+              ctx.restore();
+            }
+
+            // 3. On desktop, modulate editorial scrim smoothly by midpointPeak (zero brightness snap at boundary start/end!)
+            if (trans.midpointPeak > 0.01) {
+              if (!cachedTransLeftScrim || !cachedTransRightScrim || cachedDesktopScrimW !== logicalW) {
+                cachedDesktopScrimW = logicalW;
+                cachedTransLeftScrim = ctx.createLinearGradient(0, 0, logicalW * 0.62, 0);
+                cachedTransLeftScrim.addColorStop(0, '#0D0E10');
+                cachedTransLeftScrim.addColorStop(0.58, 'rgba(13, 14, 16, 0.82)');
+                cachedTransLeftScrim.addColorStop(1, 'rgba(13, 14, 16, 0)');
+
+                cachedTransRightScrim = ctx.createLinearGradient(logicalW * 0.84, 0, logicalW, 0);
+                cachedTransRightScrim.addColorStop(0, 'rgba(13, 14, 16, 0)');
+                cachedTransRightScrim.addColorStop(1, '#0D0E10');
+              }
+              ctx.save();
+              ctx.globalAlpha = trans.midpointPeak;
+              ctx.fillStyle = cachedTransLeftScrim;
+              ctx.fillRect(0, 0, logicalW * 0.64, logicalH);
+              ctx.fillStyle = cachedTransRightScrim;
+              ctx.fillRect(logicalW * 0.84, 0, logicalW * 0.16, logicalH);
+              ctx.restore();
+            }
+
+            // 4. Signature optical atmosphere (desktop only)
+            drawMatchCutAtmosphere(
+              ctx,
+              trans.kind,
+              trans.progress,
+              vec.bridgeRgba,
+              trans.midpointPeak,
+              logicalW,
+              logicalH,
+              true
+            );
+          }
         } else {
           const idx = story.activeIndex;
           const ch = story.chapters[idx];
           const rt = runtimesRef.current[idx];
-          const picked = pickBlendedFrames(rt, liveLocalP, allowBlendNow);
-          if (picked.source) {
+          if (singlePickBuf.source) {
             const isLastChapter = idx === MEDIA_CHAPTERS.length - 1;
             const exitScale = isLastChapter ? curtainExit.mediaScale : 1;
             const exitOffsetY = isLastChapter ? curtainExit.mediaOffsetYFrac * logicalH : 0;
+            const settledScale = isViewportMobile ? exitScale : ch.depthScale * exitScale;
             ctx.save();
             if (isLastChapter && curtainExit.mediaOpacity < 0.999) {
               ctx.globalAlpha = curtainExit.mediaOpacity;
@@ -2108,16 +2187,16 @@ export function ContinuousShowcase({
             drawSourceOnContext(
               ctx,
               MEDIA_CHAPTERS[idx].id,
-              picked.source,
+              singlePickBuf.source,
               liveLocalP,
-              ch.depthScale * exitScale,
+              settledScale,
               rt.frameCount > 0,
               0,
               exitOffsetY,
               false,
               0,
-              picked.blendSource,
-              picked.blendT
+              singlePickBuf.blendSource,
+              singlePickBuf.blendT
             );
             ctx.restore();
           }
@@ -2359,29 +2438,32 @@ export function ContinuousShowcase({
         isTouchDragging: input.isTouchDragging,
       });
 
-      // FPS-independent exponential damping: 1 - Math.exp(-stiffness * dt) across 60Hz, 90Hz & 120Hz.
-      // Tighter drag lock (24) while finger is touching, velvety coast (18) after release.
+      // Native Mobile Touch Mode: 1:1 direct thumb tracking while dragging (zero drag lag),
+      // smooth exponential coast (20) after finger release. Desktop remains unchanged.
       const isTouchLike = isMobile || input.modality === 'touch';
+      const directTouchDrag = isTouchLike && input.isTouchDragging;
       const storyStiffness = isTouchLike
-        ? input.isTouchDragging
-          ? 24
-          : 18
+        ? 20
         : Math.max(14, Math.min(18, profile.storyResponsiveness));
       const curtainStiffness = isTouchLike ? 20 : 17;
       const settleEps = 0.0001;
 
-      const nextP = stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
-        dtSec,
-        responsiveness: storyStiffness,
-        epsilon: settleEps,
-        reducedMotion,
-      });
-      const nextCP = stepResponsiveScrollProgress(a.currentCurtainProgress, a.targetCurtainProgress, {
-        dtSec,
-        responsiveness: curtainStiffness,
-        epsilon: settleEps,
-        reducedMotion,
-      });
+      const nextP = directTouchDrag
+        ? a.targetProgress
+        : stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
+            dtSec,
+            responsiveness: storyStiffness,
+            epsilon: settleEps,
+            reducedMotion,
+          });
+      const nextCP = directTouchDrag
+        ? a.targetCurtainProgress
+        : stepResponsiveScrollProgress(a.currentCurtainProgress, a.targetCurtainProgress, {
+            dtSec,
+            responsiveness: curtainStiffness,
+            epsilon: settleEps,
+            reducedMotion,
+          });
 
       const allowParallax = profile.allowPointerParallax && !isMobile && !reducedMotion;
       const targetMx = allowParallax ? a.mouseX : 0;
@@ -2406,6 +2488,39 @@ export function ContinuousShowcase({
         const tickStartMs = performance.now();
         renderFrame();
         const cpuDrawMs = Math.max(0.05, performance.now() - tickStartMs);
+
+        // Opt-in ?perf=1 console telemetry comparing hero vs. transition tick CPU time (zero overhead when off)
+        if (perfEnabled) {
+          if (lastFrameInTransition) {
+            perfTransSum += cpuDrawMs;
+            perfTransCount += 1;
+            if (cpuDrawMs > perfTransMax) perfTransMax = cpuDrawMs;
+          } else {
+            perfHeroSum += cpuDrawMs;
+            perfHeroCount += 1;
+            if (cpuDrawMs > perfHeroMax) perfHeroMax = cpuDrawMs;
+          }
+          const totalSamples = perfHeroCount + perfTransCount;
+          if (totalSamples >= 12 && (now - perfLastLogAt >= 1200 || totalSamples % 40 === 0)) {
+            perfLastLogAt = now;
+            const heroAvg = perfHeroCount > 0 ? perfHeroSum / perfHeroCount : 0;
+            const transAvg = perfTransCount > 0 ? perfTransSum / perfTransCount : 0;
+            (window as Window & { __SHOWCASE_PERF__?: Record<string, number> }).__SHOWCASE_PERF__ = {
+              heroAvgMs: Number(heroAvg.toFixed(2)),
+              heroMaxMs: Number(perfHeroMax.toFixed(2)),
+              heroFrames: perfHeroCount,
+              transAvgMs: Number(transAvg.toFixed(2)),
+              transMaxMs: Number(perfTransMax.toFixed(2)),
+              transFrames: perfTransCount,
+              dpr: Number(dpr.toFixed(2)),
+              canvasW: canvas.width,
+              canvasH: canvas.height,
+            };
+            console.info(
+              `[Showcase Perf] hero=${heroAvg.toFixed(2)}ms avg (max ${perfHeroMax.toFixed(2)}ms, n=${perfHeroCount}) | trans=${transAvg.toFixed(2)}ms avg (max ${perfTransMax.toFixed(2)}ms, n=${perfTransCount}) | dpr=${dpr.toFixed(2)} (${canvas.width}x${canvas.height})`
+            );
+          }
+        }
 
         // Apply any deferred DPR step-down strictly once settled outside an active chapter transition
         if (pendingDprDowngrade && !lastFrameInTransition && dynamicDprCeiling > 1) {
@@ -2520,7 +2635,7 @@ export function ContinuousShowcase({
       data-media-mode={activeMediaMode}
       data-device-tier={budget.tier}
       data-hero-enhancer={enhancerMode}
-      className="relative z-10 w-full bg-canvas-dark h-[640svh] lg:h-[940svh] touch-pan-y"
+      className="relative z-10 w-full bg-canvas-dark h-[480svh] lg:h-[940svh] touch-pan-y"
     >
       {/* Seamless Scroll Anchor Markers for #smartphones .. #imoveis (mapped across story track, excluding +100svh curtain handoff) */}
       {MEDIA_CHAPTERS.map((chapter, idx) => {
