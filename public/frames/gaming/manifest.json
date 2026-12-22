@@ -1,0 +1,10 @@
+{
+  "id": "gaming",
+  "generatedAt": "2026-12-21T13:13:13.314Z",
+  "fps": 15,
+  "frameCount": 60,
+  "framesPath": "/frames/gaming",
+  "mobileFramesPath": "/frames/gaming",
+  "posterPath": "/frames/gaming/poster.webp",
+  "videoPath": null
+}

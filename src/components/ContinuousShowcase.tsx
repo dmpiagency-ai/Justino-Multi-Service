@@ -1,0 +1,2344 @@
+import { useEffect, useRef, useState } from 'react';
+import gsap from 'gsap';
+import { ScrollTrigger } from 'gsap/ScrollTrigger';
+import { ArrowDown, ArrowUpRight } from 'lucide-react';
+import {
+  MEDIA_CHAPTERS,
+  type MediaChapterConfig,
+  type MediaChapterId,
+} from '../data/chapters';
+import {
+  clampProgress,
+  computeCasasParallaxZoom,
+  computeChapterTextKinematics,
+  computeContinuousStoryFrame,
+  computeCoverDrawRect,
+  computeMobilePortraitDrawRect,
+  computeShowcaseExitCurtainState,
+  formatFrameUrl,
+  getChapterAnchorProgress,
+  getScrollPhysicsProfile,
+  lerpProgress,
+  progressToFrameIndex,
+  resolveChapterCtaUrl,
+  stepResponsiveScrollProgress,
+  type TransitionKind,
+} from '../utils/scrolly';
+import { getScrollInputState, subscribeScrollInput } from '../utils/scrollInput';
+import {
+  buildProgressiveFrameOrder,
+  FrameBudgetWatchdog,
+  getEvictableChapterIndices,
+  type AdaptiveRenderBudget,
+} from '../utils/deviceTier';
+import {
+  MEDIA_BASE_URL,
+  mapLogicalToSourceFrameIndex,
+  resolveEffectiveFrameCount,
+  resolveMediaAssetUrl,
+} from '../config/media';
+import {
+  createWebGLHeroEnhancer,
+  resolveHeroEnhancerParams,
+  type WebGLHeroEnhancer,
+} from '../utils/heroEnhancer';
+
+gsap.registerPlugin(ScrollTrigger);
+
+interface ChapterManifest {
+  id: string;
+  frameCount: number;
+  framesPath: string;
+  mobileFramesPath?: string;
+  posterPath: string | null;
+  videoPath: string | null;
+}
+
+interface ContinuousShowcaseProps {
+  reducedMotion: boolean;
+  budget: AdaptiveRenderBudget;
+  hasSmoothWheel?: boolean;
+  vipUrl: string;
+  onActiveChapterChange: (chapterIndex: number) => void;
+  onSelectTarget: (targetId: string) => void;
+}
+
+type FrameSource = ImageBitmap | HTMLImageElement;
+
+interface ChapterRuntime {
+  manifest: ChapterManifest | null;
+  frames: Array<FrameSource | null>;
+  poster: FrameSource | null;
+  frameCount: number;
+  sourceFrameCount: number;
+  loadToken: number;
+  loadedAll: boolean;
+  decodeRevision: number;
+}
+
+const AMBIENT_GLOWS: Record<MediaChapterConfig['ambientHue'], string> = {
+  neutral: 'radial-gradient(ellipse 68% 58% at 68% 50%, rgba(247, 244, 239, 0.055), transparent 72%)',
+  cobalt: 'radial-gradient(ellipse 68% 58% at 68% 50%, rgba(145, 175, 225, 0.065), transparent 72%)',
+  ice: 'radial-gradient(ellipse 68% 58% at 68% 50%, rgba(175, 200, 235, 0.07), transparent 72%)',
+  amber: 'radial-gradient(ellipse 68% 58% at 68% 50%, rgba(220, 185, 145, 0.06), transparent 72%)',
+  warm: 'radial-gradient(ellipse 68% 58% at 68% 50%, rgba(235, 205, 170, 0.065), transparent 72%)',
+};
+
+const CHAPTER_TAGLINE_EMPHASIS: Record<MediaChapterId, string> = {
+  smartphones: 'preço imperdível',
+  viaturas: 'documentação em dia',
+  gaming: 'diversão sem limites',
+  'casa-tech': 'ecrã de cinema',
+  imoveis: 'sem gastar demais',
+};
+
+const MOBILE_PORTRAIT_FRAMING: Record<
+  MediaChapterId,
+  { verticalBias: number; liftRatio: number }
+> = {
+  smartphones: { verticalBias: 0.2, liftRatio: -0.105 },
+  viaturas: { verticalBias: 0.35, liftRatio: -0.045 },
+  gaming: { verticalBias: 0.3, liftRatio: -0.065 },
+  'casa-tech': { verticalBias: 0.15, liftRatio: -0.155 },
+  imoveis: { verticalBias: 0.36, liftRatio: -0.095 },
+};
+
+function renderBrandLogotypeTitle(chapter: MediaChapterConfig) {
+  return (
+    <>
+      <span>{chapter.title}</span>
+      <span className="text-[#D91B7A] tracking-normal">.</span>
+    </>
+  );
+}
+
+function renderCleanSansTagline(chapter: MediaChapterConfig) {
+  const phrase = CHAPTER_TAGLINE_EMPHASIS[chapter.id];
+  const idx = chapter.tagline.indexOf(phrase);
+  if (idx === -1) return chapter.tagline;
+  const before = chapter.tagline.slice(0, idx);
+  const after = chapter.tagline.slice(idx + phrase.length);
+  return (
+    <>
+      {before}
+      <span className="font-medium text-[#F8F8F6]">{phrase}</span>
+      {after}
+    </>
+  );
+}
+
+function releaseFrameSource(source: FrameSource | null) {
+  if (!source) return;
+  if ('close' in source && typeof source.close === 'function') {
+    try {
+      source.close();
+    } catch {
+      // Ignore already-closed ImageBitmap
+    }
+    return;
+  }
+  if ('src' in source) {
+    try {
+      source.src = '';
+    } catch {
+      // Ignore detached image cleanup errors
+    }
+  }
+}
+
+function loadImageElement(url: string): Promise<HTMLImageElement | null> {
+  return new Promise((resolve) => {
+    const img = new Image();
+    img.decoding = 'async';
+    img.referrerPolicy = 'no-referrer';
+    if (/^https?:\/\//i.test(url)) {
+      img.crossOrigin = 'anonymous';
+    }
+    img.onload = () => resolve(img);
+    img.onerror = () => resolve(null);
+    img.src = url;
+  });
+}
+
+interface MasterFramesManifest {
+  chapters?: Record<string, ChapterManifest>;
+}
+
+async function decodeBitmap(url: string, maxHeight = 1280): Promise<FrameSource | null> {
+  // Fast path: fetch + createImageBitmap(blob) decodes WebP off the main thread
+  // (no Image element round-trip, no double decode, no scroll jank while preloading on phones).
+  if (typeof createImageBitmap === 'function' && typeof fetch === 'function') {
+    try {
+      const res = await fetch(url, { credentials: 'omit', cache: 'force-cache' });
+      if (!res.ok) return null;
+      const blob = await res.blob();
+      // On weak/mobile tiers, decode 9:16 frame assets directly to target pixel ceiling in C++
+      // (~44% less RAM & GPU texture bandwidth while keeping all 60 original frames at 60fps).
+      if (maxHeight > 0 && maxHeight < 1280 && url.includes('/frames/')) {
+        try {
+          const targetW = Math.max(2, Math.round((maxHeight * 9) / 16));
+          return await createImageBitmap(blob, {
+            resizeWidth: targetW,
+            resizeHeight: maxHeight,
+            resizeQuality: 'medium',
+          });
+        } catch {
+          // Older Safari / mobile WebViews without resize options support fall back cleanly
+        }
+      }
+      return await createImageBitmap(blob);
+    } catch {
+      // Fall back to <img> decode (older Safari, CORS-restricted CDNs)
+    }
+  }
+
+  const img = await loadImageElement(url);
+  if (!img) return null;
+  if (typeof createImageBitmap === 'function') {
+    try {
+      const bmp = await createImageBitmap(img);
+      img.src = '';
+      return bmp;
+    } catch {
+      return img;
+    }
+  }
+  return img;
+}
+
+function getSourceDims(source: FrameSource): [number, number] {
+  if ('naturalWidth' in source) {
+    return [source.naturalWidth || source.width, source.naturalHeight || source.height];
+  }
+  return [source.width, source.height];
+}
+
+function pickNearestFrame(
+  runtime: ChapterRuntime,
+  localProgress: number
+): { source: FrameSource | null; frameIdx: number } {
+  if (runtime.frameCount > 0 && runtime.frames.length > 0) {
+    const idx = progressToFrameIndex(localProgress, runtime.frameCount);
+    const exact = runtime.frames[idx];
+    if (exact) return { source: exact, frameIdx: idx };
+
+    for (let offset = 1; offset < runtime.frames.length; offset++) {
+      if (idx - offset >= 0 && runtime.frames[idx - offset]) {
+        return { source: runtime.frames[idx - offset], frameIdx: idx - offset };
+      }
+      if (idx + offset < runtime.frames.length && runtime.frames[idx + offset]) {
+        return { source: runtime.frames[idx + offset], frameIdx: idx + offset };
+      }
+    }
+  }
+  return { source: runtime.poster, frameIdx: -1 };
+}
+
+/** Sub-frame interpolation resolution (crossfade steps between two adjacent film frames). */
+const FRAME_BLEND_STEPS = 10;
+
+interface PickedFrames {
+  source: FrameSource | null;
+  frameIdx: number;
+  blendSource: FrameSource | null;
+  blendIdx: number;
+  blendT: number;
+}
+
+/**
+ * Velocity-modulated sub-frame temporal interpolation:
+ * - While scrolling (`motionMix > 0`), crossfades adjacent frames smoothly around the nearest
+ *   anchor so 15fps sequences glide like continuous 60/120fps cinema without stepping.
+ * - As scrolling settles to rest (`motionMix -> 0`), `blendT` decays continuously to `0` onto
+ *   the exact nearest integer frame — delivering 100% razor-sharp studio clarity at rest with
+ *   zero static ghosting and zero extra drawImage cost.
+ */
+function pickBlendedFrames(
+  runtime: ChapterRuntime,
+  localProgress: number,
+  allowBlend: boolean,
+  motionMix = 0
+): PickedFrames {
+  const count = runtime.frameCount;
+  if (allowBlend && motionMix > 0.04 && count > 1 && runtime.frames.length === count) {
+    const pos = clampProgress(localProgress) * (count - 1);
+    const lo = Math.floor(pos);
+    const hi = Math.min(count - 1, lo + 1);
+    const a = runtime.frames[lo];
+    const b = runtime.frames[hi];
+    if (a && b && hi !== lo) {
+      const frac = pos - lo;
+      const primaryIsLo = frac < 0.5;
+      const primary = primaryIsLo ? a : b;
+      const primaryIdx = primaryIsLo ? lo : hi;
+      const secondary = primaryIsLo ? b : a;
+      const secondaryIdx = primaryIsLo ? hi : lo;
+      const rawWeight = primaryIsLo ? frac : 1 - frac;
+      const q = Math.round(rawWeight * motionMix * FRAME_BLEND_STEPS) / FRAME_BLEND_STEPS;
+      if (q <= 0.001) {
+        return { source: primary, frameIdx: primaryIdx, blendSource: null, blendIdx: -1, blendT: 0 };
+      }
+      return {
+        source: primary,
+        frameIdx: primaryIdx,
+        blendSource: secondary,
+        blendIdx: secondaryIdx,
+        blendT: q,
+      };
+    }
+  }
+  const nearest = pickNearestFrame(runtime, localProgress);
+  return { ...nearest, blendSource: null, blendIdx: -1, blendT: 0 };
+}
+
+function blendSignature(p: PickedFrames): string {
+  return p.blendSource ? `${p.frameIdx}~${p.blendIdx}:${Math.round(p.blendT * FRAME_BLEND_STEPS)}` : `${p.frameIdx}`;
+}
+
+/** Draws `source`, then crossfades `blend` on top with weight `t` (respects outer globalAlpha). */
+function blitBlended(
+  targetCtx: CanvasRenderingContext2D,
+  source: FrameSource,
+  blend: FrameSource | null,
+  t: number,
+  dx: number,
+  dy: number,
+  dw: number,
+  dh: number
+) {
+  targetCtx.drawImage(source, dx, dy, dw, dh);
+  if (blend && t > 0.001) {
+    const base = targetCtx.globalAlpha;
+    targetCtx.globalAlpha = base * t;
+    targetCtx.drawImage(blend, dx, dy, dw, dh);
+    targetCtx.globalAlpha = base;
+  }
+}
+
+/** Writes inline styles only when the value actually changed (avoids per-frame style invalidation). */
+const inlineStyleCache = new WeakMap<HTMLElement, Record<string, string>>();
+type WritableStyleProp =
+  | 'opacity'
+  | 'transform'
+  | 'visibility'
+  | 'pointerEvents'
+  | 'willChange'
+  | 'clipPath'
+  | 'transformOrigin';
+function writeStyle(el: HTMLElement, prop: WritableStyleProp, value: string) {
+  let cache = inlineStyleCache.get(el);
+  if (!cache) {
+    cache = {};
+    inlineStyleCache.set(el, cache);
+  }
+  if (cache[prop] === value) return;
+  cache[prop] = value;
+  el.style[prop] = value;
+}
+
+function yieldForTouchResponsiveness(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+interface MatchCutVectors {
+  outScale: number;
+  outOffsetX: number;
+  outOffsetY: number;
+  outRotateRad: number;
+  inScale: number;
+  inOffsetX: number;
+  inOffsetY: number;
+  inRotateRad: number;
+  bridgeRgba: string;
+}
+
+/**
+ * Computes coupled optical camera physics giving every chapter boundary its own signature:
+ * - 01 -> 02 (`orbital-lens-blend`): dynamic orbital rotation + deep portal blend
+ * - 02 -> 03 (`velocity-light-sweep`): automotive speed surge + horizontal headlight flare sweep
+ * - 03 -> 04 (`dolly-pullback-match`): continuous optical dolly-out match (KEPT)
+ * - 04 -> 05 (`architectural-tilt-rise`): vertical crane tilt-up reveal (KEPT)
+ */
+function computeMatchCutVectors(
+  kind: TransitionKind,
+  t: number,
+  w: number,
+  h: number,
+  isDesktop: boolean
+): MatchCutVectors {
+  const inv = 1 - t;
+
+  if (kind === 'orbital-lens-blend') {
+    // 01 Smartphones -> 02 Viaturas: dynamic orbital twist & vortex zoom portal
+    const easeOut = 1 - Math.pow(1 - t, 2.2);
+    const easeIn = Math.pow(t, 1.4);
+    return {
+      outScale: 1 + easeIn * 0.36,
+      outOffsetX: -easeIn * w * (isDesktop ? 0.05 : 0.04),
+      outOffsetY: -easeIn * h * 0.03,
+      outRotateRad: -easeIn * 0.145, // ~ -8.3° sleek orbital exit twist
+      inScale: 0.84 + easeOut * 0.16,
+      inOffsetX: (1 - easeOut) * w * (isDesktop ? 0.04 : 0.03),
+      inOffsetY: (1 - easeOut) * h * 0.035,
+      inRotateRad: (1 - easeOut) * 0.085, // ~ +4.9° surging straight into lock-in
+      bridgeRgba: '176, 206, 245',
+    };
+  }
+
+  if (kind === 'velocity-light-sweep') {
+    // 02 Viaturas -> 03 Gaming: crisp automotive acceleration whip with headlight streak handoff
+    const travelX = w * (isDesktop ? 0.18 : 0.22);
+    const whipOut = Math.pow(t, 1.65);
+    const whipIn = 1 - Math.pow(1 - t, 2.0);
+    return {
+      outScale: 1 + whipOut * 0.16,
+      outOffsetX: -whipOut * travelX,
+      outOffsetY: whipOut * h * 0.015,
+      outRotateRad: -whipOut * 0.028,
+      inScale: 1.13 - whipIn * 0.13,
+      inOffsetX: (1 - whipIn) * travelX * 0.92,
+      inOffsetY: -(1 - whipIn) * h * 0.015,
+      inRotateRad: (1 - whipIn) * 0.026,
+      bridgeRgba: '164, 210, 255',
+    };
+  }
+
+  if (kind === 'dolly-pullback-match') {
+    // 03 Gaming -> 04 TVs & Portáteis: continuous optical dolly-out matching the laptop dolly-out film (KEPT)
+    return {
+      outScale: 1 - t * 0.14,
+      outOffsetX: 0,
+      outOffsetY: -t * h * 0.03,
+      outRotateRad: 0,
+      inScale: 1.22 - t * 0.22,
+      inOffsetX: 0,
+      inOffsetY: inv * h * 0.025,
+      inRotateRad: 0,
+      bridgeRgba: '226, 198, 162',
+    };
+  }
+
+  // 04 TVs & Portáteis -> 05 Casas: vertical architectural crane tilt-up into warm evening light (KEPT)
+  const travelY = h * (isDesktop ? 0.12 : 0.1);
+  return {
+    outScale: 1 - t * 0.07,
+    outOffsetX: 0,
+    outOffsetY: t * travelY,
+    outRotateRad: 0,
+    inScale: 1.06 - t * 0.06,
+    inOffsetX: 0,
+    inOffsetY: -inv * travelY,
+    inRotateRad: 0,
+    bridgeRgba: '238, 206, 166',
+  };
+}
+
+/**
+ * Renders signature optical atmosphere per transition:
+ * - `orbital-lens-blend`: concentric sweeping lens ring + radial portal flare
+ * - `velocity-light-sweep`: sweeping horizontal anamorphic headlight streak across the frame
+ * - `dolly-pullback-match` / `architectural-tilt-rise`: classic velvet obsidian bloom
+ */
+function drawMatchCutAtmosphere(
+  ctx: CanvasRenderingContext2D,
+  kind: TransitionKind,
+  progress: number,
+  bridgeRgba: string,
+  peak: number,
+  w: number,
+  h: number,
+  isDesktop: boolean
+) {
+  if (peak <= 0.01) return;
+
+  ctx.save();
+  const cx = isDesktop ? w * 0.66 : w * 0.5;
+  const cy = h * 0.46;
+
+  if (kind === 'orbital-lens-blend') {
+    // Sweeping orbital radial portal glow
+    const maxR = Math.max(w, h) * 0.72;
+    const glow = ctx.createRadialGradient(cx, cy, maxR * 0.06, cx, cy, maxR);
+    glow.addColorStop(0, `rgba(${bridgeRgba}, ${(peak * 0.14).toFixed(3)})`);
+    glow.addColorStop(0.45, `rgba(247, 244, 239, ${(peak * 0.045).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(13, 14, 16, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+
+    // Sleek rotating orbital lens arc (dynamic kinetic signature linking phone -> car)
+    const arcRadius = Math.min(w, h) * (0.28 + progress * 0.24);
+    const startAngle = -Math.PI * 0.65 + progress * Math.PI * 1.45;
+    ctx.strokeStyle = `rgba(247, 244, 239, ${(peak * 0.28).toFixed(3)})`;
+    ctx.lineWidth = 1.25;
+    ctx.beginPath();
+    ctx.arc(cx, cy, arcRadius, startAngle, startAngle + Math.PI * 0.62);
+    ctx.stroke();
+
+    const innerRadius = arcRadius * 0.76;
+    ctx.strokeStyle = `rgba(${bridgeRgba}, ${(peak * 0.2).toFixed(3)})`;
+    ctx.lineWidth = 1;
+    ctx.beginPath();
+    ctx.arc(cx, cy, innerRadius, startAngle + Math.PI, startAngle + Math.PI * 1.52);
+    ctx.stroke();
+  } else if (kind === 'velocity-light-sweep') {
+    // Sweeping horizontal anamorphic headlight streak gliding from car -> gaming
+    const sweepX = -w * 0.25 + progress * (w * 1.5);
+    const streakW = Math.max(240, w * 0.42);
+    const streakGrad = ctx.createLinearGradient(sweepX - streakW * 0.5, 0, sweepX + streakW * 0.5, 0);
+    streakGrad.addColorStop(0, 'rgba(164, 210, 255, 0)');
+    streakGrad.addColorStop(0.5, `rgba(218, 234, 255, ${(peak * 0.17).toFixed(3)})`);
+    streakGrad.addColorStop(1, 'rgba(164, 210, 255, 0)');
+    ctx.fillStyle = streakGrad;
+    ctx.fillRect(sweepX - streakW * 0.5, 0, streakW, h);
+
+    // Razor-thin horizontal cinema lens flare line along vehicle beltline
+    const lineY = Math.round(h * 0.52);
+    const flare = ctx.createLinearGradient(0, lineY, w, lineY);
+    flare.addColorStop(0, 'rgba(218, 234, 255, 0)');
+    flare.addColorStop(Math.max(0.05, Math.min(0.95, progress)), `rgba(247, 244, 239, ${(peak * 0.48).toFixed(3)})`);
+    flare.addColorStop(1, 'rgba(218, 234, 255, 0)');
+    ctx.fillStyle = flare;
+    ctx.fillRect(0, lineY - 1, w, 2);
+
+    // Soft ambient automotive bloom
+    const glow = ctx.createRadialGradient(sweepX, lineY, 0, sweepX, lineY, Math.max(w, h) * 0.52);
+    glow.addColorStop(0, `rgba(${bridgeRgba}, ${(peak * 0.12).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(13, 14, 16, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+  } else {
+    // Classic velvet optical depth bloom for dolly-pullback-match & architectural-tilt-rise
+    const radius = Math.max(w, h) * 0.68;
+    const glow = ctx.createRadialGradient(cx, cy, 0, cx, cy, radius);
+    glow.addColorStop(0, `rgba(${bridgeRgba}, ${(peak * 0.085).toFixed(3)})`);
+    glow.addColorStop(0.55, `rgba(${bridgeRgba}, ${(peak * 0.025).toFixed(3)})`);
+    glow.addColorStop(1, 'rgba(13, 14, 16, 0)');
+    ctx.fillStyle = glow;
+    ctx.fillRect(0, 0, w, h);
+  }
+
+  // Soft perimeter depth vignette ensuring any receding, rotated, or drifting frame melts into #0D0E10
+  const edgeAlpha = (peak * 0.72).toFixed(3);
+  const edgeW = Math.round(w * 0.16);
+  const leftV = ctx.createLinearGradient(0, 0, edgeW, 0);
+  leftV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlpha})`);
+  leftV.addColorStop(1, 'rgba(13, 14, 16, 0)');
+  ctx.fillStyle = leftV;
+  ctx.fillRect(0, 0, edgeW, h);
+
+  const rightV = ctx.createLinearGradient(w - edgeW, 0, w, 0);
+  rightV.addColorStop(0, 'rgba(13, 14, 16, 0)');
+  rightV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlpha})`);
+  ctx.fillStyle = rightV;
+  ctx.fillRect(w - edgeW, 0, edgeW, h);
+
+  const edgeH = Math.round(h * 0.14);
+  const topV = ctx.createLinearGradient(0, 0, 0, edgeH);
+  topV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlpha})`);
+  topV.addColorStop(1, 'rgba(13, 14, 16, 0)');
+  ctx.fillStyle = topV;
+  ctx.fillRect(0, 0, w, edgeH);
+
+  const botV = ctx.createLinearGradient(0, h - edgeH, 0, h);
+  botV.addColorStop(0, 'rgba(13, 14, 16, 0)');
+  botV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlpha})`);
+  ctx.fillStyle = botV;
+  ctx.fillRect(0, h - edgeH, w, edgeH);
+
+  ctx.restore();
+}
+
+/**
+ * Single unified, pinned 100svh dark-studio cinema showcase spanning Chapters 01–05.
+ * Each chapter boundary carries its own bespoke optical transition:
+ * - 01->02: orbital-lens-blend | 02->03: velocity-light-sweep
+ * - 03->04: dolly-pullback-match | 04->05: architectural-tilt-rise
+ */
+export function ContinuousShowcase({
+  reducedMotion,
+  budget,
+  hasSmoothWheel,
+  vipUrl,
+  onActiveChapterChange,
+  onSelectTarget,
+}: ContinuousShowcaseProps) {
+  const trackRef = useRef<HTMLElement | null>(null);
+  const stageRef = useRef<HTMLDivElement | null>(null);
+  const canvasRef = useRef<HTMLCanvasElement | null>(null);
+  const glCanvasRef = useRef<HTMLCanvasElement | null>(null);
+  const desktopCopyRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const desktopTitleRefs = useRef<Array<HTMLHeadingElement | null>>([]);
+  const desktopSubRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const desktopCtaRefs = useRef<Array<HTMLAnchorElement | null>>([]);
+  const mobileCopyRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const mobileTitleRefs = useRef<Array<HTMLHeadingElement | null>>([]);
+  const mobileSubRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const mobileCtaRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const liveProgressBarRef = useRef<HTMLDivElement | null>(null);
+  const bottomHudRef = useRef<HTMLDivElement | null>(null);
+  const bottomCueRef = useRef<HTMLDivElement | null>(null);
+  const exitVeilRef = useRef<HTMLDivElement | null>(null);
+
+  const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [manifestsVersion, setManifestsVersion] = useState<number>(0);
+  const [enhancerMode, setEnhancerMode] = useState<'webgl-cas' | '2d-native'>('2d-native');
+
+  const onActiveChangeRef = useRef(onActiveChapterChange);
+  onActiveChangeRef.current = onActiveChapterChange;
+
+  const budgetRef = useRef(budget);
+  budgetRef.current = budget;
+
+  const hasSmoothWheelRef = useRef(hasSmoothWheel ?? budget.useSmoothWheel);
+  hasSmoothWheelRef.current = hasSmoothWheel ?? budget.useSmoothWheel;
+
+  const wakeLoopRef = useRef<() => void>(() => {});
+  const isVisibleRef = useRef<boolean>(true);
+
+  const runtimesRef = useRef<ChapterRuntime[]>(
+    MEDIA_CHAPTERS.map(() => ({
+      manifest: null,
+      frames: [],
+      poster: null,
+      frameCount: 0,
+      sourceFrameCount: 0,
+      loadToken: 0,
+      loadedAll: false,
+      decodeRevision: 0,
+    }))
+  );
+
+  const animRef = useRef({
+    targetProgress: 0,
+    currentProgress: 0,
+    targetCurtainProgress: 0,
+    currentCurtainProgress: 0,
+    mouseX: 0,
+    mouseY: 0,
+    smoothMouseX: 0,
+    smoothMouseY: 0,
+    motionMix: 0,
+    lastReportedIndex: 0,
+    needsDraw: true,
+    forceCanvasDraw: true,
+    lastCanvasSignature: '',
+    lastProgressRailBar: -1,
+    lastProgressBar: -1,
+    hiddenDesktopChapters: [false, true, true, true, true] as boolean[],
+    hiddenMobileChapters: [false, true, true, true, true] as boolean[],
+  });
+  const progressRailElRef = useRef<HTMLElement | null>(null);
+
+  // Clean up all decoded ImageBitmaps / HTMLImageElements on unmount
+  useEffect(() => {
+    const runtimes = runtimesRef.current;
+    return () => {
+      for (const rt of runtimes) {
+        for (let i = 0; i < rt.frames.length; i++) {
+          releaseFrameSource(rt.frames[i]);
+          rt.frames[i] = null;
+        }
+        releaseFrameSource(rt.poster);
+        rt.poster = null;
+      }
+    };
+  }, []);
+
+  // 1. Single-request Master Manifest + Preloaded Frame-0 Poster boot (opens light & fast like a PDF)
+  useEffect(() => {
+    let cancelled = false;
+
+    const applyChapterManifest = (idx: number, data: ChapterManifest) => {
+      const chapter = MEDIA_CHAPTERS[idx];
+      const rt = runtimesRef.current[idx];
+      rt.manifest = data;
+      const sourceCount = data.frameCount > 0 ? data.frameCount : 0;
+      rt.sourceFrameCount = sourceCount;
+      rt.frameCount = resolveEffectiveFrameCount(sourceCount, chapter.targetFrames);
+    };
+
+    const ensureSingleManifest = async (idx: number) => {
+      const rt = runtimesRef.current[idx];
+      if (rt.manifest) return;
+      const chapter = MEDIA_CHAPTERS[idx];
+      try {
+        const manifestUrl = resolveMediaAssetUrl(chapter.manifestPath, MEDIA_BASE_URL);
+        const res = await fetch(manifestUrl, { cache: 'default' });
+        if (res.ok) {
+          const data = (await res.json()) as ChapterManifest;
+          if (!cancelled) applyChapterManifest(idx, data);
+        }
+      } catch {
+        // Silently fall back to studio poster
+      }
+    };
+
+    const decodeChapterPoster = async (idx: number) => {
+      const chapter = MEDIA_CHAPTERS[idx];
+      const rt = runtimesRef.current[idx];
+      if (rt.poster) return;
+      const posterUrl = rt.manifest?.posterPath
+        ? resolveMediaAssetUrl(rt.manifest.posterPath, MEDIA_BASE_URL)
+        : chapter.posterPath;
+      const posterBmp = await decodeBitmap(posterUrl, budgetRef.current.maxDecodeHeight);
+      if (!cancelled && posterBmp) {
+        rt.poster = posterBmp;
+        rt.decodeRevision += 1;
+        animRef.current.needsDraw = true;
+        animRef.current.forceCanvasDraw = true;
+        wakeLoopRef.current();
+      }
+    };
+
+    const init = async () => {
+      // Load all 5 chapter descriptors in ONE preloaded 1.5 KB JSON fetch (zero 5x waterfall)
+      const masterPromise = (async () => {
+        try {
+          const masterUrl = resolveMediaAssetUrl('/frames/manifest.json', MEDIA_BASE_URL);
+          const res = await fetch(masterUrl, { cache: 'default' });
+          if (res.ok) {
+            const master = (await res.json()) as MasterFramesManifest;
+            if (!cancelled && master.chapters) {
+              MEDIA_CHAPTERS.forEach((ch, idx) => {
+                const entry = master.chapters?.[ch.id];
+                if (entry) applyChapterManifest(idx, entry);
+              });
+              return true;
+            }
+          }
+        } catch {
+          // Fall back to individual chapter manifest below
+        }
+        return false;
+      })();
+
+      // Decode preloaded Chapter 0 poster in parallel with master manifest parse
+      const ch0PreloadedPosterUrl = resolveMediaAssetUrl(
+        '/frames/smartphones/poster.webp',
+        MEDIA_BASE_URL
+      );
+      const [hasMaster, preloadedPoster] = await Promise.all([
+        masterPromise,
+        decodeBitmap(ch0PreloadedPosterUrl, budgetRef.current.maxDecodeHeight),
+      ]);
+      if (cancelled) {
+        releaseFrameSource(preloadedPoster);
+        return;
+      }
+
+      if (preloadedPoster) {
+        const rt0 = runtimesRef.current[0];
+        rt0.poster = preloadedPoster;
+        rt0.decodeRevision += 1;
+        animRef.current.needsDraw = true;
+        animRef.current.forceCanvasDraw = true;
+        wakeLoopRef.current();
+      }
+
+      if (!hasMaster) {
+        await ensureSingleManifest(0);
+      }
+      await decodeChapterPoster(0);
+      if (cancelled) return;
+      setManifestsVersion((v) => v + 1);
+
+      // Let Chapter 0 Pass-1 keyframes take 100% network priority first, then warm posters 1..4 quietly
+      await yieldForTouchResponsiveness(budgetRef.current.isMobileViewport ? 220 : 50);
+      for (let i = 1; i < MEDIA_CHAPTERS.length; i++) {
+        if (cancelled) return;
+        if (!hasMaster) {
+          await ensureSingleManifest(i);
+        }
+        await yieldForTouchResponsiveness(budgetRef.current.isMobileViewport ? 90 : 20);
+        await decodeChapterPoster(i);
+      }
+      if (!cancelled && !hasMaster) {
+        setManifestsVersion((v) => v + 1);
+      }
+    };
+
+    void init();
+    return () => {
+      cancelled = true;
+    };
+  }, []);
+
+  // 2. Windowed Preloader (Active N & N+1) + Aggressive Eviction (> retentionRadius away)
+  useEffect(() => {
+    if (manifestsVersion === 0) return;
+    let cancelled = false;
+    const currentBudget = budgetRef.current;
+
+    const evictIndices = getEvictableChapterIndices(
+      activeIndex,
+      MEDIA_CHAPTERS.length,
+      currentBudget.retentionRadius
+    );
+    for (const evictIdx of evictIndices) {
+      const rt = runtimesRef.current[evictIdx];
+      if (!rt || rt.frames.length === 0) continue;
+      for (let i = 0; i < rt.frames.length; i++) {
+        releaseFrameSource(rt.frames[i]);
+        rt.frames[i] = null;
+      }
+      rt.frames = [];
+      rt.loadToken += 1;
+      rt.loadedAll = false;
+      rt.decodeRevision += 1;
+    }
+
+    const loadChapterFrames = async (idx: number) => {
+      const chapter = MEDIA_CHAPTERS[idx];
+      const rt = runtimesRef.current[idx];
+      const manifest = rt?.manifest;
+      if (!rt || !manifest || manifest.frameCount <= 0 || rt.loadedAll) return;
+
+      const sourceCount = rt.sourceFrameCount > 0 ? rt.sourceFrameCount : manifest.frameCount;
+      const effectiveCount = resolveEffectiveFrameCount(sourceCount, chapter?.targetFrames);
+      if (effectiveCount <= 0) return;
+
+      const myToken = ++rt.loadToken;
+      const isStale = () => cancelled || rt.loadToken !== myToken;
+
+      rt.sourceFrameCount = sourceCount;
+      rt.frameCount = effectiveCount;
+      if (rt.frames.length !== effectiveCount) {
+        rt.frames = new Array<FrameSource | null>(effectiveCount).fill(null);
+      }
+
+      const isMobile = currentBudget.isMobileViewport;
+      const rawBasePath =
+        isMobile && manifest.mobileFramesPath ? manifest.mobileFramesPath : manifest.framesPath;
+      const basePath = resolveMediaAssetUrl(rawBasePath, MEDIA_BASE_URL);
+      const getFrameUrl = (logicalIdx: number) =>
+        formatFrameUrl(basePath, mapLogicalToSourceFrameIndex(logicalIdx, effectiveCount, sourceCount));
+
+      const maxDecodeH = currentBudget.maxDecodeHeight;
+
+      if (reducedMotion) {
+        const finalIdx = effectiveCount - 1;
+        if (!rt.frames[finalIdx]) {
+          const finalFrame = await decodeBitmap(getFrameUrl(finalIdx), maxDecodeH);
+          if (isStale()) {
+            releaseFrameSource(finalFrame);
+            return;
+          }
+          if (finalFrame) {
+            rt.frames[finalIdx] = finalFrame;
+            rt.decodeRevision += 1;
+            rt.loadedAll = true;
+            animRef.current.needsDraw = true;
+            animRef.current.forceCanvasDraw = true;
+            wakeLoopRef.current();
+          }
+        }
+        return;
+      }
+
+      const decodeOrder = buildProgressiveFrameOrder(
+        effectiveCount,
+        currentBudget.frameStride,
+        currentBudget.keyframeStride
+      );
+
+      // Immediate Frame 0 decode so opening scrub frame is ready before batch fill
+      if (decodeOrder.length > 0 && !rt.frames[decodeOrder[0]]) {
+        const firstIdx = decodeOrder[0];
+        const first = await decodeBitmap(getFrameUrl(firstIdx), maxDecodeH);
+        if (isStale()) {
+          releaseFrameSource(first);
+          return;
+        }
+        if (first) {
+          rt.frames[firstIdx] = first;
+          rt.decodeRevision += 1;
+          animRef.current.needsDraw = true;
+          animRef.current.forceCanvasDraw = true;
+          wakeLoopRef.current();
+        }
+      }
+
+      const pass1KeyframeCount = Math.ceil(effectiveCount / Math.max(1, currentBudget.keyframeStride)) + 2;
+      const batchSize = currentBudget.decodeBatchSize;
+      for (let offset = 1; offset < decodeOrder.length; offset += batchSize) {
+        if (isStale()) return;
+        const batchIndices: number[] = [];
+        for (let j = offset; j < Math.min(offset + batchSize, decodeOrder.length); j++) {
+          const frameIdx = decodeOrder[j];
+          if (!rt.frames[frameIdx]) batchIndices.push(frameIdx);
+        }
+        if (batchIndices.length === 0) continue;
+
+        const bitmaps = await Promise.all(
+          batchIndices.map((frameIdx) => decodeBitmap(getFrameUrl(frameIdx), maxDecodeH))
+        );
+
+        if (isStale()) {
+          bitmaps.forEach(releaseFrameSource);
+          return;
+        }
+
+        bitmaps.forEach((bmp, k) => {
+          if (bmp) rt.frames[batchIndices[k]] = bmp;
+        });
+        rt.decodeRevision += 1;
+        animRef.current.needsDraw = true;
+        animRef.current.forceCanvasDraw = true;
+        wakeLoopRef.current();
+
+        // Pass-1 keyframes rush through quickly so 0..100% scrubbing is ready in ~200ms;
+        // Pass-2 in-between frames yield dynamically whenever the user's thumb is actively dragging
+        // so even weak phones sustain a locked 60fps during background streaming.
+        const isDraggingNow = getScrollInputState().isTouchDragging;
+        if (isDraggingNow) {
+          await yieldForTouchResponsiveness(currentBudget.tier === 'lite' ? 28 : 16);
+        } else if (offset >= pass1KeyframeCount) {
+          if (currentBudget.tier === 'lite') {
+            await yieldForTouchResponsiveness(6);
+          } else if (currentBudget.isMobileViewport) {
+            await yieldForTouchResponsiveness(4);
+          }
+        }
+      }
+
+      if (!isStale()) {
+        rt.loadedAll = true;
+      }
+    };
+
+    const priorityIndices = [activeIndex, activeIndex + 1, activeIndex - 1].filter(
+      (i, pos, arr) =>
+        i >= 0 &&
+        i < MEDIA_CHAPTERS.length &&
+        Math.abs(i - activeIndex) <= currentBudget.retentionRadius &&
+        arr.indexOf(i) === pos
+    );
+
+    const run = async () => {
+      if (priorityIndices.length > 0) {
+        await loadChapterFrames(priorityIndices[0]);
+      }
+      for (let k = 1; k < priorityIndices.length; k++) {
+        if (cancelled) break;
+        await loadChapterFrames(priorityIndices[k]);
+      }
+    };
+
+    void run();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [
+    activeIndex,
+    manifestsVersion,
+    reducedMotion,
+    budget.frameStride,
+    budget.isMobileViewport,
+    budget.retentionRadius,
+    budget.tier,
+  ]);
+
+  // 3. Coupled GSAP ScrollTriggers:
+  //    - Story trigger maps Chapters 01–05 [0..1] right up to the moment #presenca enters the viewport
+  //    - Curtain trigger maps the final 100svh overlap [0..1] as the white #F8F8F6 sheet rises over pinned Casas
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+
+    const getStoryScrollDistance = () => {
+      const stageH = stageRef.current?.offsetHeight || window.innerHeight;
+      return Math.max(1, track.offsetHeight - stageH * 2);
+    };
+
+    const storyTrigger = ScrollTrigger.create({
+      trigger: track,
+      start: 'top top',
+      end: () => `+=${getStoryScrollDistance()}`,
+      invalidateOnRefresh: true,
+      scrub: false,
+      onUpdate: (self) => {
+        const p = clampProgress(self.progress);
+        animRef.current.targetProgress = p;
+        if (p < 0.999) {
+          animRef.current.targetCurtainProgress = 0;
+        }
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onEnterBack: () => {
+        animRef.current.targetCurtainProgress = 0;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onLeave: () => {
+        animRef.current.targetProgress = 1;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onLeaveBack: () => {
+        animRef.current.targetProgress = 0;
+        animRef.current.targetCurtainProgress = 0;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+    });
+
+    const curtainTrigger = ScrollTrigger.create({
+      trigger: track,
+      start: () => `top+=${getStoryScrollDistance()} top`,
+      end: 'bottom bottom',
+      invalidateOnRefresh: true,
+      scrub: false,
+      onUpdate: (self) => {
+        const cp = clampProgress(self.progress);
+        animRef.current.targetProgress = 1;
+        animRef.current.targetCurtainProgress = cp;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onEnter: () => {
+        animRef.current.targetProgress = 1;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onEnterBack: () => {
+        animRef.current.targetProgress = 1;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onLeave: () => {
+        animRef.current.targetProgress = 1;
+        animRef.current.targetCurtainProgress = 1;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+      onLeaveBack: () => {
+        animRef.current.targetCurtainProgress = 0;
+        animRef.current.needsDraw = true;
+        wakeLoopRef.current();
+      },
+    });
+
+    return () => {
+      storyTrigger.kill();
+      curtainTrigger.kill();
+    };
+  }, []);
+
+  // 4. Pause compositor when off-screen or browser tab is hidden
+  useEffect(() => {
+    const track = trackRef.current;
+    if (!track) return;
+
+    const handleVisibility = () => {
+      if (!document.hidden && isVisibleRef.current) {
+        animRef.current.needsDraw = true;
+        animRef.current.forceCanvasDraw = true;
+        wakeLoopRef.current();
+      }
+    };
+    document.addEventListener('visibilitychange', handleVisibility);
+
+    let io: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      io = new IntersectionObserver(
+        ([entry]) => {
+          isVisibleRef.current = entry.isIntersecting;
+          if (entry.isIntersecting) {
+            animRef.current.needsDraw = true;
+            animRef.current.forceCanvasDraw = true;
+            wakeLoopRef.current();
+          }
+        },
+        { rootMargin: '240px 0px 240px 0px' }
+      );
+      io.observe(track);
+    }
+
+    return () => {
+      document.removeEventListener('visibilitychange', handleVisibility);
+      io?.disconnect();
+    };
+  }, []);
+
+  // 5. Single demand-driven 60fps requestAnimationFrame compositor with 4 geometric transitions
+  useEffect(() => {
+    const stageEl = stageRef.current;
+    const canvas = canvasRef.current;
+    if (!stageEl || !canvas) return;
+    const ctx = canvas.getContext('2d', { alpha: false });
+    if (!ctx) return;
+
+    const a = animRef.current;
+    const watchdog = new FrameBudgetWatchdog(28, 8);
+    const desktopWatchdog = new FrameBudgetWatchdog(32, 10);
+    const glCanvas = glCanvasRef.current;
+    let casDowngraded = false;
+    let enhancer: WebGLHeroEnhancer | null = null;
+    let casActive = false;
+
+    const syncPresentationLayer = (useGl: boolean) => {
+      casActive = useGl;
+      if (glCanvas) {
+        glCanvas.style.display = useGl ? 'block' : 'none';
+        if (!useGl) {
+          glCanvas.width = 1;
+          glCanvas.height = 1;
+        }
+      }
+      canvas.style.visibility = useGl ? 'hidden' : 'visible';
+      setEnhancerMode(useGl ? 'webgl-cas' : '2d-native');
+    };
+
+    if (glCanvas && budgetRef.current.enableHeroEnhancer) {
+      enhancer = createWebGLHeroEnhancer(glCanvas, () => {
+        casDowngraded = true;
+        syncPresentationLayer(false);
+      });
+      syncPresentationLayer(Boolean(enhancer));
+    } else {
+      syncPresentationLayer(false);
+    }
+
+    let logicalW = 1;
+    let logicalH = 1;
+    let dpr = 1;
+    let dynamicDprCeiling = Math.min(budgetRef.current.dprCap, 2);
+    let dynamicSmoothing: ImageSmoothingQuality = budgetRef.current.smoothingQuality;
+    let dynamicBlend = budgetRef.current.enableFrameBlend && !reducedMotion;
+    let cachedDesktopLeftScrim: CanvasGradient | null = null;
+    let cachedTransLeftScrim: CanvasGradient | null = null;
+    let cachedTransRightScrim: CanvasGradient | null = null;
+    let cachedDesktopScrimW = 0;
+
+    const syncSize = (force = false) => {
+      const rect = stageEl.getBoundingClientRect();
+      const nextW = Math.max(1, Math.round(rect.width));
+      const nextH = Math.max(1, Math.round(rect.height));
+      // Cap backing-store pixel dimensions at ~3200x1800 (~1.4x native 1280px source height)
+      // so 4K/5K monitors @ 2x DPR avoid 15-megapixel texture uploads and run 120/144fps cleanly.
+      const pixelBudgetDpr = Math.max(1, Math.min(3200 / nextW, 1800 / nextH));
+      const nextDpr = Math.min(
+        window.devicePixelRatio || 1,
+        dynamicDprCeiling,
+        2,
+        pixelBudgetDpr
+      );
+      // Skip sub-2px mobile address-bar jitter to avoid expensive GPU backing-store reallocations
+      if (
+        !force &&
+        Math.abs(nextW - logicalW) < 2 &&
+        Math.abs(nextH - logicalH) < 2 &&
+        Math.abs(nextDpr - dpr) < 0.02
+      ) {
+        return;
+      }
+      logicalW = nextW;
+      logicalH = nextH;
+      dpr = nextDpr;
+      canvas.width = Math.round(logicalW * dpr);
+      canvas.height = Math.round(logicalH * dpr);
+      cachedDesktopLeftScrim = null;
+      cachedTransLeftScrim = null;
+      cachedTransRightScrim = null;
+      cachedDesktopScrimW = 0;
+
+      a.needsDraw = true;
+      a.forceCanvasDraw = true;
+      wakeLoopRef.current();
+    };
+
+    syncSize(true);
+    const ro = new ResizeObserver(() => syncSize(false));
+    ro.observe(stageEl);
+
+    const handlePointerMove = (e: PointerEvent) => {
+      if (reducedMotion || e.pointerType !== 'mouse' || logicalW < 1024) return;
+      a.mouseX = (e.clientX / Math.max(1, window.innerWidth) - 0.5) * 2;
+      a.mouseY = (e.clientY / Math.max(1, window.innerHeight) - 0.5) * 2;
+      a.needsDraw = true;
+      wakeLoopRef.current();
+    };
+
+    window.addEventListener('pointermove', handlePointerMove, { passive: true });
+
+    // Single reusable offscreen scratch canvas fixed to source dimensions (zero per-frame canvas
+    // resizing during desktop transitions) + cached feather gradients for 0-GC rendering.
+    const scratchCanvas = document.createElement('canvas');
+    const scratchCtx = scratchCanvas.getContext('2d');
+    let scratchMaskW = 0;
+    let scratchMaskH = 0;
+    let cachedScratchHMask: CanvasGradient | null = null;
+    let cachedScratchVMaskStd: CanvasGradient | null = null;
+    let cachedScratchVMaskCar: CanvasGradient | null = null;
+
+    let cachedMobileGradKey = '';
+    let cachedMobileTopGrad: CanvasGradient | null = null;
+    let cachedMobileBotGrad: CanvasGradient | null = null;
+    let cachedMobileCarTopMask: CanvasGradient | null = null;
+
+    const drawSourceOnContext = (
+      targetCtx: CanvasRenderingContext2D,
+      chapterId: MediaChapterId,
+      source: FrameSource,
+      localProgress: number,
+      extraScale: number,
+      hasFrames: boolean,
+      extraOffsetX = 0,
+      extraOffsetY = 0,
+      isCompositePass = false,
+      extraRotateRad = 0,
+      blendSource: FrameSource | null = null,
+      blendT = 0
+    ) => {
+      const [srcW, srcH] = getSourceDims(source);
+      const srcRatio = srcW / Math.max(1, srcH);
+      const isDesktop = logicalW >= 1024;
+      const isPortraitMediaOnDesktop = isDesktop && srcRatio < 0.85;
+      const casasMotion =
+        chapterId === 'imoveis'
+          ? computeCasasParallaxZoom(localProgress, logicalH, reducedMotion)
+          : null;
+
+      targetCtx.imageSmoothingEnabled = true;
+      targetCtx.imageSmoothingQuality = isDesktop && casasMotion ? 'high' : dynamicSmoothing;
+
+      if (isPortraitMediaOnDesktop) {
+        const casasScale = casasMotion ? casasMotion.scale : 1;
+        const casasParallaxY = casasMotion ? casasMotion.parallaxY : 0;
+        const drawH = logicalH * 0.94 * (reducedMotion ? 1 : extraScale) * casasScale;
+        const drawW = drawH * srcRatio;
+        const px = (reducedMotion ? 0 : -a.smoothMouseX * 8) + extraOffsetX;
+        const py = (reducedMotion ? 0 : -a.smoothMouseY * 6) + extraOffsetY;
+        const desktopLiftY =
+          chapterId === 'smartphones' || chapterId === 'imoveis'
+            ? -Math.round(logicalH * 0.055)
+            : 0;
+        const centerX = logicalW * 0.67 + px;
+        const centerY = logicalH * 0.5 + desktopLiftY + casasParallaxY + py;
+        const drawX = centerX - drawW * 0.5;
+        const drawY = centerY - drawH * 0.5;
+
+        if (isCompositePass && scratchCtx) {
+          // Fixed-resolution offscreen buffer matching source dims: ZERO GPU backing-store reallocations!
+          const sw = Math.max(2, srcW);
+          const sh = Math.max(2, srcH);
+          if (scratchCanvas.width !== sw || scratchCanvas.height !== sh) {
+            scratchCanvas.width = sw;
+            scratchCanvas.height = sh;
+            scratchMaskW = sw;
+            scratchMaskH = sh;
+            cachedScratchHMask = scratchCtx.createLinearGradient(0, 0, sw, 0);
+            cachedScratchHMask.addColorStop(0, 'rgba(0,0,0,0)');
+            cachedScratchHMask.addColorStop(0.24, 'rgba(0,0,0,1)');
+            cachedScratchHMask.addColorStop(0.76, 'rgba(0,0,0,1)');
+            cachedScratchHMask.addColorStop(1, 'rgba(0,0,0,0)');
+
+            cachedScratchVMaskStd = scratchCtx.createLinearGradient(0, 0, 0, sh);
+            cachedScratchVMaskStd.addColorStop(0, 'rgba(0,0,0,0)');
+            cachedScratchVMaskStd.addColorStop(0.18, 'rgba(0,0,0,1)');
+            cachedScratchVMaskStd.addColorStop(0.84, 'rgba(0,0,0,1)');
+            cachedScratchVMaskStd.addColorStop(1, 'rgba(0,0,0,0)');
+
+            cachedScratchVMaskCar = scratchCtx.createLinearGradient(0, 0, 0, sh);
+            cachedScratchVMaskCar.addColorStop(0, 'rgba(0,0,0,0)');
+            cachedScratchVMaskCar.addColorStop(0.28, 'rgba(0,0,0,1)');
+            cachedScratchVMaskCar.addColorStop(0.84, 'rgba(0,0,0,1)');
+            cachedScratchVMaskCar.addColorStop(1, 'rgba(0,0,0,0)');
+          } else {
+            scratchCtx.clearRect(0, 0, sw, sh);
+          }
+
+          scratchCtx.save();
+          scratchCtx.globalCompositeOperation = 'source-over';
+          scratchCtx.imageSmoothingEnabled = true;
+          scratchCtx.imageSmoothingQuality = dynamicSmoothing;
+          blitBlended(scratchCtx, source, blendSource, blendT, 0, 0, sw, sh);
+
+          scratchCtx.globalCompositeOperation = 'destination-in';
+          if (cachedScratchHMask && scratchMaskW === sw && scratchMaskH === sh) {
+            scratchCtx.fillStyle = cachedScratchHMask;
+            scratchCtx.fillRect(0, 0, sw, sh);
+          }
+          const vMask = chapterId === 'viaturas' ? cachedScratchVMaskCar : cachedScratchVMaskStd;
+          if (vMask) {
+            scratchCtx.fillStyle = vMask;
+            scratchCtx.fillRect(0, 0, sw, sh);
+          }
+          scratchCtx.restore();
+
+          targetCtx.save();
+          if (extraRotateRad !== 0) {
+            targetCtx.translate(centerX, centerY);
+            targetCtx.rotate(extraRotateRad);
+            targetCtx.drawImage(scratchCanvas, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+          } else {
+            targetCtx.drawImage(scratchCanvas, drawX, drawY, drawW, drawH);
+          }
+          targetCtx.restore();
+        } else {
+          targetCtx.save();
+          if (extraRotateRad !== 0) {
+            targetCtx.translate(centerX, centerY);
+            targetCtx.rotate(extraRotateRad);
+            blitBlended(targetCtx, source, blendSource, blendT, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+          } else {
+            blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, drawW, drawH);
+          }
+          targetCtx.restore();
+
+          if (!isCompositePass) {
+            const featherX = Math.max(64, drawW * 0.24);
+            const leftFade = targetCtx.createLinearGradient(drawX - 6, 0, drawX + featherX, 0);
+            leftFade.addColorStop(0, '#0D0E10');
+            leftFade.addColorStop(1, 'rgba(13, 14, 16, 0)');
+            targetCtx.fillStyle = leftFade;
+            targetCtx.fillRect(drawX - 6, drawY - 6, featherX + 6, drawH + 12);
+
+            const rightStart = drawX + drawW - featherX;
+            const rightFade = targetCtx.createLinearGradient(rightStart, 0, drawX + drawW + 6, 0);
+            rightFade.addColorStop(0, 'rgba(13, 14, 16, 0)');
+            rightFade.addColorStop(1, '#0D0E10');
+            targetCtx.fillStyle = rightFade;
+            targetCtx.fillRect(rightStart, drawY - 6, featherX + 6, drawH + 12);
+
+            const topFeatherRatio = chapterId === 'viaturas' ? 0.24 : 0.16;
+            const featherYTop = Math.max(64, drawH * topFeatherRatio);
+            const topFade = targetCtx.createLinearGradient(0, drawY - 6, 0, drawY + featherYTop);
+            topFade.addColorStop(0, '#0D0E10');
+            topFade.addColorStop(1, 'rgba(13, 14, 16, 0)');
+            targetCtx.fillStyle = topFade;
+            targetCtx.fillRect(drawX - 6, drawY - 6, drawW + 12, featherYTop + 6);
+
+            const botFeatherRatio = chapterId === 'imoveis' ? 0.24 : 0.16;
+            const featherYBot = Math.max(60, drawH * botFeatherRatio);
+            const botStart = drawY + drawH - featherYBot;
+            const botFade = targetCtx.createLinearGradient(0, botStart, 0, drawY + drawH + 6);
+            botFade.addColorStop(0, 'rgba(13, 14, 16, 0)');
+            botFade.addColorStop(1, '#0D0E10');
+            targetCtx.fillStyle = botFade;
+            targetCtx.fillRect(drawX - 6, botStart, drawW + 12, featherYBot + 6);
+          }
+        }
+      } else if (!isDesktop && srcRatio < 0.85) {
+        // Unified mobile/tablet portrait framing across all 5 hero chapters:
+        // fits full width without horizontal edge bleeding ("vazando") on tall phones,
+        // and caps height on wider portrait tablets, blending seamlessly into #0D0E10.
+        const casasScale = casasMotion ? casasMotion.scale : 1;
+        const casasParallaxY = casasMotion ? casasMotion.parallaxY : 0;
+        const framing = MOBILE_PORTRAIT_FRAMING[chapterId];
+        const rect = computeMobilePortraitDrawRect(srcW, srcH, logicalW, logicalH, {
+          scale: (reducedMotion ? 1 : Math.max(0.84, extraScale)) * casasScale,
+          verticalBias: framing.verticalBias,
+          liftRatio: framing.liftRatio,
+          offsetX: extraOffsetX,
+          offsetY: casasParallaxY + extraOffsetY,
+        });
+        const { dx: drawX, dy: drawY, dw: drawW, dh: drawH } = rect;
+
+        if (extraRotateRad !== 0) {
+          targetCtx.save();
+          const cx = drawX + drawW * 0.5;
+          const cy = drawY + drawH * 0.5;
+          targetCtx.translate(cx, cy);
+          targetCtx.rotate(extraRotateRad);
+          blitBlended(targetCtx, source, blendSource, blendT, -drawW * 0.5, -drawH * 0.5, drawW, drawH);
+          targetCtx.restore();
+        } else {
+          blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, drawW, drawH);
+        }
+
+        // Feather lateral edges only when frame is genuinely inset from viewport edges (e.g. tablet or zoom-out transition)
+        if (drawX > 2) {
+          const sideFeather = Math.max(40, drawW * 0.14);
+          const leftGrad = targetCtx.createLinearGradient(drawX - 4, 0, drawX + sideFeather, 0);
+          leftGrad.addColorStop(0, '#0D0E10');
+          leftGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          targetCtx.fillStyle = leftGrad;
+          targetCtx.fillRect(drawX - 4, drawY - 4, sideFeather + 4, drawH + 8);
+        }
+        if (drawX + drawW < logicalW - 2) {
+          const sideFeather = Math.max(40, drawW * 0.14);
+          const rightStart = drawX + drawW - sideFeather;
+          const rightGrad = targetCtx.createLinearGradient(rightStart, 0, drawX + drawW + 4, 0);
+          rightGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
+          rightGrad.addColorStop(1, '#0D0E10');
+          targetCtx.fillStyle = rightGrad;
+          targetCtx.fillRect(rightStart, drawY - 4, sideFeather + 4, drawH + 8);
+        }
+
+        const topFeather = Math.max(48, drawH * (chapterId === 'viaturas' ? 0.2 : 0.12));
+        const botFeather = Math.max(58, drawH * 0.14);
+        const botStart = drawY + drawH - botFeather;
+        const maskBottom =
+          chapterId === 'viaturas'
+            ? Math.max(Math.round(logicalH * 0.24), Math.round(drawY + drawH * 0.26))
+            : 0;
+        const gradKey = `${chapterId}:${Math.round(drawY)}:${Math.round(drawH)}:${logicalH}`;
+
+        if (gradKey !== cachedMobileGradKey) {
+          cachedMobileGradKey = gradKey;
+          cachedMobileTopGrad = targetCtx.createLinearGradient(0, drawY - 4, 0, drawY + topFeather);
+          cachedMobileTopGrad.addColorStop(0, '#0D0E10');
+          cachedMobileTopGrad.addColorStop(1, 'rgba(13, 14, 16, 0)');
+
+          cachedMobileBotGrad = targetCtx.createLinearGradient(0, botStart, 0, drawY + drawH + 4);
+          cachedMobileBotGrad.addColorStop(0, 'rgba(13, 14, 16, 0)');
+          cachedMobileBotGrad.addColorStop(1, '#0D0E10');
+
+          if (chapterId === 'viaturas') {
+            cachedMobileCarTopMask = targetCtx.createLinearGradient(0, 0, 0, maskBottom);
+            cachedMobileCarTopMask.addColorStop(0, '#0D0E10');
+            cachedMobileCarTopMask.addColorStop(0.62, 'rgba(13, 14, 16, 0.88)');
+            cachedMobileCarTopMask.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          } else {
+            cachedMobileCarTopMask = null;
+          }
+        }
+
+        if (cachedMobileTopGrad) {
+          targetCtx.fillStyle = cachedMobileTopGrad;
+          targetCtx.fillRect(drawX - 4, drawY - 4, drawW + 8, topFeather + 4);
+        }
+        if (cachedMobileBotGrad) {
+          targetCtx.fillStyle = cachedMobileBotGrad;
+          targetCtx.fillRect(drawX - 4, botStart, drawW + 8, botFeather + 4);
+        }
+        if (chapterId === 'viaturas' && cachedMobileCarTopMask) {
+          targetCtx.fillStyle = cachedMobileCarTopMask;
+          targetCtx.fillRect(0, 0, logicalW, maskBottom);
+        }
+      } else {
+        const dollyZoom = hasFrames ? 1.0 : 1.02 + localProgress * 0.05;
+        const casasScale = casasMotion ? casasMotion.scale : 1;
+        const casasParallaxY = casasMotion ? casasMotion.parallaxY : 0;
+        const safeScale = (reducedMotion ? 1.0 : Math.max(0.84, extraScale)) * casasScale;
+        const baseRect = computeCoverDrawRect(
+          srcW,
+          srcH,
+          logicalW,
+          logicalH,
+          reducedMotion ? 1.0 : isDesktop ? dollyZoom : 1.0,
+          reducedMotion || !isDesktop ? 0 : -a.smoothMouseX * 0.12,
+          reducedMotion || !isDesktop
+            ? 0
+            : (hasFrames ? 0 : (localProgress - 0.5) * 0.2) - a.smoothMouseY * 0.08
+        );
+
+        // Apply true optical Z-depth scaling around the visual center so both push-in and pull-back feel deeply 3D
+        const scaledW = baseRect.dw * safeScale;
+        const scaledH = baseRect.dh * safeScale;
+        const centeredX = baseRect.dx - (scaledW - baseRect.dw) * 0.5;
+        const centeredY = baseRect.dy - (scaledH - baseRect.dh) * 0.5;
+
+        let mobileLiftY = 0;
+        if (!isDesktop && chapterId === 'smartphones') {
+          // Lift smartphone higher on mobile (like TVs) so copy and CTA never cover the phone
+          mobileLiftY = -Math.round(logicalH * 0.115);
+        } else if (!isDesktop && chapterId === 'gaming') {
+          mobileLiftY = -Math.round(logicalH * 0.075);
+        } else if (!isDesktop && chapterId === 'casa-tech') {
+          // Lift TV + laptop higher on mobile so title/subtitle clear the full keyboard cleanly
+          mobileLiftY = -Math.round(logicalH * 0.165);
+        } else if (!isDesktop && chapterId === 'imoveis') {
+          mobileLiftY = -Math.round(logicalH * 0.105);
+        }
+
+        const drawX = centeredX + extraOffsetX;
+        const drawY = centeredY + mobileLiftY + casasParallaxY + extraOffsetY;
+        if (extraRotateRad !== 0) {
+          targetCtx.save();
+          const cx = drawX + scaledW * 0.5;
+          const cy = drawY + scaledH * 0.5;
+          targetCtx.translate(cx, cy);
+          targetCtx.rotate(extraRotateRad);
+          blitBlended(targetCtx, source, blendSource, blendT, -scaledW * 0.5, -scaledH * 0.5, scaledW, scaledH);
+          targetCtx.restore();
+        } else {
+          blitBlended(targetCtx, source, blendSource, blendT, drawX, drawY, scaledW, scaledH);
+        }
+
+        // Feather any exposed edge seamlessly into #0D0E10 whenever optical depth-scale < 1 or camera glides
+        const edgeMarginX = Math.max(44, scaledW * 0.16);
+        const edgeMarginY = Math.max(48, scaledH * 0.15);
+        if (drawX > -2 || drawX + scaledW < logicalW + 2) {
+          const leftF = targetCtx.createLinearGradient(drawX - 4, 0, drawX + edgeMarginX, 0);
+          leftF.addColorStop(0, '#0D0E10');
+          leftF.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          targetCtx.fillStyle = leftF;
+          targetCtx.fillRect(drawX - 4, drawY - 4, edgeMarginX + 4, scaledH + 8);
+
+          const rightF = targetCtx.createLinearGradient(
+            drawX + scaledW - edgeMarginX,
+            0,
+            drawX + scaledW + 4,
+            0
+          );
+          rightF.addColorStop(0, 'rgba(13, 14, 16, 0)');
+          rightF.addColorStop(1, '#0D0E10');
+          targetCtx.fillStyle = rightF;
+          targetCtx.fillRect(drawX + scaledW - edgeMarginX, drawY - 4, edgeMarginX + 4, scaledH + 8);
+        }
+
+        if (drawY > -2 || drawY + scaledH < logicalH + 2 || mobileLiftY < 0) {
+          const topF = targetCtx.createLinearGradient(0, drawY - 4, 0, drawY + edgeMarginY);
+          topF.addColorStop(0, '#0D0E10');
+          topF.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          targetCtx.fillStyle = topF;
+          targetCtx.fillRect(drawX - 4, drawY - 4, scaledW + 8, edgeMarginY + 4);
+
+          const botH =
+            !isDesktop && (chapterId === 'casa-tech' || chapterId === 'smartphones')
+              ? Math.max(56, Math.min(112, scaledH * 0.12))
+              : Math.max(edgeMarginY, Math.abs(mobileLiftY) * 1.9);
+          const edgeBottom = drawY + scaledH;
+          const botF = targetCtx.createLinearGradient(0, edgeBottom - botH, 0, edgeBottom + 4);
+          botF.addColorStop(0, 'rgba(13, 14, 16, 0)');
+          botF.addColorStop(1, '#0D0E10');
+          targetCtx.fillStyle = botF;
+          targetCtx.fillRect(drawX - 4, edgeBottom - botH, scaledW + 8, botH + 8);
+        }
+
+        if (!isDesktop && chapterId === 'viaturas') {
+          const maskH = Math.round(logicalH * 0.22);
+          const carTopMask = targetCtx.createLinearGradient(0, 0, 0, maskH);
+          carTopMask.addColorStop(0, '#0D0E10');
+          carTopMask.addColorStop(0.55, 'rgba(13, 14, 16, 0.78)');
+          carTopMask.addColorStop(1, 'rgba(13, 14, 16, 0)');
+          targetCtx.fillStyle = carTopMask;
+          targetCtx.fillRect(0, 0, logicalW, maskH);
+        }
+
+        if (isDesktop) {
+          if (!cachedDesktopLeftScrim || cachedDesktopScrimW !== logicalW) {
+            cachedDesktopLeftScrim = targetCtx.createLinearGradient(0, 0, logicalW * 0.64, 0);
+            cachedDesktopLeftScrim.addColorStop(0, 'rgba(13, 14, 16, 0.96)');
+            cachedDesktopLeftScrim.addColorStop(0.55, 'rgba(13, 14, 16, 0.68)');
+            cachedDesktopLeftScrim.addColorStop(1, 'rgba(13, 14, 16, 0)');
+            cachedDesktopScrimW = logicalW;
+          }
+          targetCtx.fillStyle = cachedDesktopLeftScrim;
+          targetCtx.fillRect(0, 0, logicalW * 0.66, logicalH);
+        }
+      }
+    };
+
+    const renderFrame = () => {
+      const story = computeContinuousStoryFrame(a.currentProgress, MEDIA_CHAPTERS.length);
+      const isDesktop = logicalW >= 1024;
+
+      if (story.activeIndex !== a.lastReportedIndex) {
+        a.lastReportedIndex = story.activeIndex;
+        setActiveIndex(story.activeIndex);
+        onActiveChangeRef.current(story.activeIndex);
+      }
+
+      const activeChState = story.chapters[story.activeIndex];
+      const liveLocalP = reducedMotion ? 1 : activeChState?.localProgress ?? 0;
+
+      // Update live 1px chapter timeline bar & scoped ProgressRail element (never documentElement!)
+      const clampedBar = Math.max(0.02, liveLocalP);
+      if (liveProgressBarRef.current && Math.abs(clampedBar - a.lastProgressBar) >= 0.004) {
+        a.lastProgressBar = clampedBar;
+        liveProgressBarRef.current.style.transform = `scaleX(${clampedBar.toFixed(3)})`;
+      }
+      const railBar = Math.max(0.08, liveLocalP);
+      if (Math.abs(railBar - a.lastProgressRailBar) >= 0.008) {
+        a.lastProgressRailBar = railBar;
+        if (!progressRailElRef.current) {
+          progressRailElRef.current = document.querySelector<HTMLElement>('[data-testid="progress-rail"]');
+        }
+        progressRailElRef.current?.style.setProperty('--active-chapter-progress', railBar.toFixed(3));
+      }
+
+      // Build dirty-frame signature (tracks rounded frame indices, active geometric wipe, & parallax)
+      const trans = !reducedMotion ? story.activeTransition : null;
+      const parallaxSig =
+        isDesktop && !reducedMotion
+          ? `${Math.round(a.smoothMouseX * 40)},${Math.round(a.smoothMouseY * 40)}`
+          : '0';
+
+      // Synchronize Casas exit choreography strictly with the rising white #F8F8F6 editorial sheet
+      // (zero premature fadeout while #presenca is still below the viewport!)
+      const cP = a.currentCurtainProgress;
+      const isViewportMobile = logicalW < 1024;
+      const curtainExit = computeShowcaseExitCurtainState(cP, reducedMotion, isViewportMobile);
+
+      let canvasSignature = '';
+      if (trans) {
+        const fromRt = runtimesRef.current[trans.fromIndex];
+        const toRt = runtimesRef.current[trans.toIndex];
+        const fromPicked = pickBlendedFrames(
+          fromRt,
+          story.chapters[trans.fromIndex].localProgress,
+          dynamicBlend,
+          a.motionMix
+        );
+        const toPicked = pickBlendedFrames(
+          toRt,
+          story.chapters[trans.toIndex].localProgress,
+          dynamicBlend,
+          a.motionMix
+        );
+        canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * 320)}|${trans.fromIndex}:${blendSignature(fromPicked)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPicked)}:${toRt.decodeRevision}@${parallaxSig}`;
+      } else {
+        const idx = story.activeIndex;
+        const rt = runtimesRef.current[idx];
+        const picked = pickBlendedFrames(rt, liveLocalP, dynamicBlend, a.motionMix);
+        const curtainSig = cP > 0.001 ? `:X${Math.round(cP * 200)}` : '';
+        const casasSig =
+          MEDIA_CHAPTERS[idx]?.id === 'imoveis' && !reducedMotion
+            ? `:C${Math.round(liveLocalP * 180)}`
+            : '';
+        canvasSignature = `S:${idx}:${blendSignature(picked)}:${rt.decodeRevision}${casasSig}${curtainSig}@${parallaxSig}`;
+      }
+
+      if (a.forceCanvasDraw || canvasSignature !== a.lastCanvasSignature) {
+        a.forceCanvasDraw = false;
+        a.lastCanvasSignature = canvasSignature;
+
+        ctx.save();
+        ctx.setTransform(dpr, 0, 0, dpr, 0, 0);
+        ctx.fillStyle = '#0D0E10';
+        ctx.fillRect(0, 0, logicalW, logicalH);
+
+        if (trans) {
+          const fromCh = story.chapters[trans.fromIndex];
+          const toCh = story.chapters[trans.toIndex];
+          const fromRt = runtimesRef.current[trans.fromIndex];
+          const toRt = runtimesRef.current[trans.toIndex];
+          const fromPicked = pickBlendedFrames(fromRt, fromCh.localProgress, dynamicBlend, a.motionMix);
+          const toPicked = pickBlendedFrames(toRt, toCh.localProgress, dynamicBlend, a.motionMix);
+
+          const vec = computeMatchCutVectors(
+            trans.kind,
+            trans.progress,
+            logicalW,
+            logicalH,
+            isDesktop
+          );
+
+          // 1. Outgoing scene stays in live motion while executing its unique chapter exit
+          if (fromPicked.source && trans.outAlpha > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = trans.outAlpha;
+            drawSourceOnContext(
+              ctx,
+              MEDIA_CHAPTERS[trans.fromIndex].id,
+              fromPicked.source,
+              fromCh.localProgress,
+              vec.outScale,
+              fromRt.frameCount > 0,
+              vec.outOffsetX,
+              vec.outOffsetY,
+              true,
+              vec.outRotateRad,
+              fromPicked.blendSource,
+              fromPicked.blendT
+            );
+            ctx.restore();
+          }
+
+          // 2. Incoming scene is already alive and inherits exact camera momentum (zero hard clip cut!)
+          if (toPicked.source && trans.inAlpha > 0.01) {
+            ctx.save();
+            ctx.globalAlpha = trans.inAlpha;
+            drawSourceOnContext(
+              ctx,
+              MEDIA_CHAPTERS[trans.toIndex].id,
+              toPicked.source,
+              toCh.localProgress,
+              vec.inScale,
+              toRt.frameCount > 0,
+              vec.inOffsetX,
+              vec.inOffsetY,
+              true,
+              vec.inRotateRad,
+              toPicked.blendSource,
+              toPicked.blendT
+            );
+            ctx.restore();
+          }
+
+          // 3. On desktop, apply unified full-alpha obsidian editorial scrim once over composite (zero seam bands!)
+          if (isDesktop) {
+            if (!cachedTransLeftScrim || !cachedTransRightScrim || cachedDesktopScrimW !== logicalW) {
+              cachedDesktopScrimW = logicalW;
+              cachedTransLeftScrim = ctx.createLinearGradient(0, 0, logicalW * 0.62, 0);
+              cachedTransLeftScrim.addColorStop(0, '#0D0E10');
+              cachedTransLeftScrim.addColorStop(0.58, 'rgba(13, 14, 16, 0.82)');
+              cachedTransLeftScrim.addColorStop(1, 'rgba(13, 14, 16, 0)');
+
+              cachedTransRightScrim = ctx.createLinearGradient(logicalW * 0.84, 0, logicalW, 0);
+              cachedTransRightScrim.addColorStop(0, 'rgba(13, 14, 16, 0)');
+              cachedTransRightScrim.addColorStop(1, '#0D0E10');
+            }
+            ctx.fillStyle = cachedTransLeftScrim;
+            ctx.fillRect(0, 0, logicalW * 0.64, logicalH);
+            ctx.fillStyle = cachedTransRightScrim;
+            ctx.fillRect(logicalW * 0.84, 0, logicalW * 0.16, logicalH);
+          }
+
+          // 4. Signature optical atmosphere (orbital arc / headlight sweep / velvet depth bloom)
+          drawMatchCutAtmosphere(
+            ctx,
+            trans.kind,
+            trans.progress,
+            vec.bridgeRgba,
+            trans.midpointPeak,
+            logicalW,
+            logicalH,
+            isDesktop
+          );
+        } else {
+          const idx = story.activeIndex;
+          const ch = story.chapters[idx];
+          const rt = runtimesRef.current[idx];
+          const picked = pickBlendedFrames(rt, liveLocalP, dynamicBlend, a.motionMix);
+          if (picked.source) {
+            const isLastChapter = idx === MEDIA_CHAPTERS.length - 1;
+            const exitScale = isLastChapter ? curtainExit.mediaScale : 1;
+            const exitOffsetY = isLastChapter ? curtainExit.mediaOffsetYFrac * logicalH : 0;
+            ctx.save();
+            if (isLastChapter && curtainExit.mediaOpacity < 0.999) {
+              ctx.globalAlpha = curtainExit.mediaOpacity;
+            }
+            drawSourceOnContext(
+              ctx,
+              MEDIA_CHAPTERS[idx].id,
+              picked.source,
+              liveLocalP,
+              ch.depthScale * exitScale,
+              rt.frameCount > 0,
+              0,
+              exitOffsetY,
+              false,
+              0,
+              picked.blendSource,
+              picked.blendT
+            );
+            ctx.restore();
+          }
+        }
+
+        ctx.restore();
+
+        if (casActive && enhancer) {
+          const activeChapterId = MEDIA_CHAPTERS[story.activeIndex]?.id;
+          const enhancerParams = resolveHeroEnhancerParams(budgetRef.current.tier, {
+            isMobileViewport: logicalW < 768,
+            downgraded: casDowngraded,
+            chapterId: activeChapterId,
+          });
+          const presented = enhancer.present(canvas, enhancerParams);
+          if (!presented) {
+            casDowngraded = true;
+            enhancer.dispose();
+            enhancer = null;
+            syncPresentationLayer(false);
+          }
+        }
+      }
+
+      // Viewport-gated DOM updates: mutate ONLY the active viewport's visible chapters & promote GPU layers on demand
+      const lastChapterIndex = story.chapters.length - 1;
+      for (let i = 0; i < story.chapters.length; i++) {
+        const ch = story.chapters[i];
+        const isLastChapter = i === lastChapterIndex;
+        const exitState =
+          isLastChapter && cP > 0.001
+            ? computeShowcaseExitCurtainState(cP, reducedMotion, isViewportMobile)
+            : null;
+        const isVisibleNow = ch.copyOpacity > 0.01 && (!exitState || exitState.titleOpacity > 0.01);
+
+        if (!isViewportMobile) {
+          if (!isVisibleNow && a.hiddenDesktopChapters[i]) continue;
+          const dEl = desktopCopyRefs.current[i];
+          if (!dEl) continue;
+
+          if (!isVisibleNow) {
+            writeStyle(dEl, 'opacity', '0');
+            writeStyle(dEl, 'visibility', 'hidden');
+            writeStyle(dEl, 'pointerEvents', 'none');
+            writeStyle(dEl, 'willChange', 'auto');
+            a.hiddenDesktopChapters[i] = true;
+            continue;
+          }
+
+          a.hiddenDesktopChapters[i] = false;
+          const isInteractive = ch.copyOpacity > 0.25 && (!exitState || exitState.allowPointerEvents);
+          const desktopKin = computeChapterTextKinematics(i, ch, {
+            reducedMotion,
+            isMobile: false,
+          });
+          const subOpacity = reducedMotion ? ch.copyOpacity : ch.subtitleOpacity;
+          const ctaOp = reducedMotion ? ch.copyOpacity : ch.ctaOpacity;
+
+          writeStyle(dEl, 'willChange', 'transform');
+          writeStyle(dEl, 'opacity', '1');
+          writeStyle(dEl, 'transform', desktopKin.containerTransform);
+          writeStyle(dEl, 'pointerEvents', isInteractive ? 'auto' : 'none');
+          writeStyle(dEl, 'visibility', 'visible');
+
+          const dTitle = desktopTitleRefs.current[i];
+          if (dTitle) {
+            writeStyle(dTitle, 'transformOrigin', desktopKin.titleOrigin);
+            writeStyle(dTitle, 'clipPath', desktopKin.titleClipPath);
+            writeStyle(
+              dTitle,
+              'transform',
+              exitState
+                ? `${desktopKin.titleTransform} translate3d(0px, ${exitState.titleShiftY.toFixed(1)}px, 0)`
+                : desktopKin.titleTransform
+            );
+            writeStyle(dTitle, 'opacity', (ch.titleReveal * (exitState ? exitState.titleOpacity : 1)).toFixed(3));
+          }
+          const dSub = desktopSubRefs.current[i];
+          if (dSub) {
+            writeStyle(dSub, 'opacity', (subOpacity * (exitState ? exitState.subtitleOpacity : 1)).toFixed(3));
+            writeStyle(
+              dSub,
+              'transform',
+              exitState
+                ? `${desktopKin.subTransform} translate3d(0px, ${exitState.subtitleShiftY.toFixed(1)}px, 0)`
+                : desktopKin.subTransform
+            );
+          }
+          const dCta = desktopCtaRefs.current[i];
+          if (dCta) {
+            writeStyle(dCta, 'opacity', (ctaOp * (exitState ? exitState.ctaOpacity : 1)).toFixed(3));
+            writeStyle(
+              dCta,
+              'transform',
+              exitState
+                ? `${desktopKin.ctaTransform} translate3d(0px, ${exitState.ctaShiftY.toFixed(1)}px, 0) scale(${exitState.ctaScale.toFixed(3)})`
+                : desktopKin.ctaTransform
+            );
+          }
+        } else {
+          if (!isVisibleNow && a.hiddenMobileChapters[i]) continue;
+          const mEl = mobileCopyRefs.current[i];
+          if (!mEl) continue;
+
+          if (!isVisibleNow) {
+            writeStyle(mEl, 'opacity', '0');
+            writeStyle(mEl, 'visibility', 'hidden');
+            writeStyle(mEl, 'pointerEvents', 'none');
+            writeStyle(mEl, 'willChange', 'auto');
+            a.hiddenMobileChapters[i] = true;
+            continue;
+          }
+
+          a.hiddenMobileChapters[i] = false;
+          const isInteractive = ch.copyOpacity > 0.25 && (!exitState || exitState.allowPointerEvents);
+          const mobileKin = computeChapterTextKinematics(i, ch, {
+            reducedMotion,
+            isMobile: true,
+          });
+          const subOpacity = reducedMotion ? ch.copyOpacity : ch.subtitleOpacity;
+          const ctaOp = reducedMotion ? ch.copyOpacity : ch.ctaOpacity;
+
+          writeStyle(mEl, 'willChange', 'transform, opacity');
+          writeStyle(mEl, 'opacity', '1');
+          writeStyle(mEl, 'transform', mobileKin.containerTransform);
+          writeStyle(mEl, 'pointerEvents', isInteractive ? 'auto' : 'none');
+          writeStyle(mEl, 'visibility', 'visible');
+
+          const mTitle = mobileTitleRefs.current[i];
+          if (mTitle) {
+            writeStyle(mTitle, 'transformOrigin', mobileKin.titleOrigin);
+            writeStyle(mTitle, 'clipPath', mobileKin.titleClipPath);
+            writeStyle(
+              mTitle,
+              'transform',
+              exitState
+                ? `${mobileKin.titleTransform} translate3d(0px, ${exitState.titleShiftY.toFixed(1)}px, 0)`
+                : mobileKin.titleTransform
+            );
+            writeStyle(mTitle, 'opacity', (ch.titleReveal * (exitState ? exitState.titleOpacity : 1)).toFixed(3));
+          }
+          const mSub = mobileSubRefs.current[i];
+          if (mSub) {
+            writeStyle(mSub, 'opacity', (subOpacity * (exitState ? exitState.subtitleOpacity : 1)).toFixed(3));
+            writeStyle(
+              mSub,
+              'transform',
+              exitState
+                ? `${mobileKin.subTransform} translate3d(0px, ${exitState.subtitleShiftY.toFixed(1)}px, 0)`
+                : mobileKin.subTransform
+            );
+          }
+          const mCta = mobileCtaRefs.current[i];
+          if (mCta) {
+            writeStyle(mCta, 'opacity', (ctaOp * (exitState ? exitState.ctaOpacity : 1)).toFixed(3));
+            writeStyle(
+              mCta,
+              'transform',
+              exitState
+                ? `${mobileKin.ctaTransform} translate3d(0px, ${exitState.ctaShiftY.toFixed(1)}px, 0) scale(${exitState.ctaScale.toFixed(3)})`
+                : mobileKin.ctaTransform
+            );
+          }
+        }
+      }
+
+      // Smooth full-stage obsidian depth veil behind the rising #F8F8F6 sheet + independent bottom cue exit
+      if (exitVeilRef.current) {
+        writeStyle(exitVeilRef.current, 'opacity', curtainExit.veilOpacity.toFixed(3));
+      }
+      if (bottomCueRef.current) {
+        writeStyle(bottomCueRef.current, 'opacity', curtainExit.hudOpacity.toFixed(3));
+        writeStyle(bottomCueRef.current, 'transform', `translate3d(0px, ${curtainExit.hudShiftY.toFixed(1)}px, 0)`);
+        writeStyle(bottomCueRef.current, 'pointerEvents', curtainExit.allowPointerEvents ? 'auto' : 'none');
+      }
+    };
+
+    let rafId = 0;
+    let lastTickTime = 0;
+
+    const tick = (now: number) => {
+      rafId = 0;
+      if (document.hidden || !isVisibleRef.current) {
+        lastTickTime = 0;
+        return;
+      }
+
+      const rawDeltaMs = lastTickTime > 0 ? now - lastTickTime : 16.67;
+      const dtSec = Math.max(0.004, Math.min(0.05, rawDeltaMs / 1000));
+      const isMobile = logicalW < 1024;
+      const input = getScrollInputState();
+      const isMobileMouseWheel = isMobile && input.modality === 'mouse-wheel';
+      const profile = getScrollPhysicsProfile(input.modality, {
+        hasLenis: hasSmoothWheelRef.current && input.modality === 'mouse-wheel',
+        reducedMotion,
+        isTouchDragging: input.isTouchDragging,
+      });
+
+      const nextP = stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
+        dtSec,
+        responsiveness: profile.storyResponsiveness,
+        epsilon: profile.epsilon,
+        reducedMotion,
+      });
+      const nextCP = stepResponsiveScrollProgress(
+        a.currentCurtainProgress,
+        a.targetCurtainProgress,
+        {
+          dtSec,
+          responsiveness: profile.curtainResponsiveness,
+          epsilon: profile.epsilon,
+          reducedMotion,
+        }
+      );
+
+      const allowParallax = profile.allowPointerParallax && !isMobile && !reducedMotion;
+      const targetMx = allowParallax ? a.mouseX : 0;
+      const targetMy = allowParallax ? a.mouseY : 0;
+      const pointerAlpha = reducedMotion ? 1 : 1 - Math.exp(-8.5 * dtSec);
+      const nextMx = lerpProgress(a.smoothMouseX, targetMx, pointerAlpha, 0.002);
+      const nextMy = lerpProgress(a.smoothMouseY, targetMy, pointerAlpha, 0.002);
+
+      // Velocity-modulated sub-frame blend: ramps up during slow-to-medium tactile scrubbing
+      // (turning 15fps sequences into continuous 60/120fps motion), skips extra blit on rapid
+      // multi-frame flicks (>0.42 global progress/sec), and settles smoothly to 0 at rest
+      // so every resting studio product photo is 100% single-frame sharp with zero ghosting.
+      const progressSpeed = Math.abs(nextP - a.currentProgress) / dtSec;
+      const minBlendSpeed = isMobileMouseWheel ? 0.0035 : 0.0055;
+      const maxBlendSpeed = isMobileMouseWheel ? 0.52 : 0.42;
+      const targetMotionMix =
+        dynamicBlend && !reducedMotion && progressSpeed > minBlendSpeed && progressSpeed < maxBlendSpeed
+          ? 1
+          : 0;
+      const mixAlpha = 1 - Math.exp(-(targetMotionMix > a.motionMix ? 22 : 16) * dtSec);
+      const nextMotionMix = lerpProgress(a.motionMix, targetMotionMix, mixAlpha, 0.02);
+
+      const changed =
+        nextP !== a.currentProgress ||
+        nextCP !== a.currentCurtainProgress ||
+        nextMx !== a.smoothMouseX ||
+        nextMy !== a.smoothMouseY ||
+        nextMotionMix !== a.motionMix;
+
+      a.currentProgress = nextP;
+      a.currentCurtainProgress = nextCP;
+      a.smoothMouseX = nextMx;
+      a.smoothMouseY = nextMy;
+      a.motionMix = nextMotionMix;
+
+      if (changed || a.needsDraw) {
+        a.needsDraw = false;
+        renderFrame();
+
+        const activeWatchdog = isMobile ? watchdog : desktopWatchdog;
+        if (lastTickTime > 0 && (casActive || dynamicBlend || dynamicDprCeiling > 1)) {
+          if (activeWatchdog.recordFrameDelta(rawDeltaMs)) {
+            // Graceful 3-stage step-down on both phones and integrated-GPU monitors:
+            // CAS sharpening -> sub-frame crossfade -> backing-store DPR
+            if (casActive) {
+              casDowngraded = true;
+              enhancer?.dispose();
+              enhancer = null;
+              syncPresentationLayer(false);
+              activeWatchdog.reset();
+            } else if (dynamicBlend) {
+              dynamicBlend = false;
+              a.motionMix = 0;
+              a.forceCanvasDraw = true;
+              activeWatchdog.reset();
+            } else if (dynamicDprCeiling > 1) {
+              dynamicDprCeiling = isMobile ? 1 : 1.25;
+              dynamicSmoothing = isMobile ? 'low' : 'medium';
+              syncSize(true);
+            }
+          }
+        }
+        lastTickTime = now;
+      } else {
+        lastTickTime = 0;
+      }
+
+      const settleEps = Math.max(0.00018, profile.epsilon);
+      const stillSettling =
+        Math.abs(a.targetProgress - a.currentProgress) > settleEps ||
+        Math.abs(a.targetCurtainProgress - a.currentCurtainProgress) > settleEps ||
+        Math.abs(targetMx - a.smoothMouseX) > 0.002 ||
+        Math.abs(targetMy - a.smoothMouseY) > 0.002 ||
+        Math.abs(targetMotionMix - a.motionMix) > 0.02 ||
+        a.needsDraw;
+
+      if (stillSettling) {
+        rafId = requestAnimationFrame(tick);
+      } else {
+        lastTickTime = 0;
+      }
+    };
+
+    wakeLoopRef.current = () => {
+      if (rafId === 0 && !document.hidden && isVisibleRef.current) {
+        rafId = requestAnimationFrame(tick);
+      }
+    };
+
+    const unsubscribeInput = subscribeScrollInput(() => {
+      wakeLoopRef.current();
+    });
+
+    wakeLoopRef.current();
+
+    return () => {
+      if (rafId !== 0) cancelAnimationFrame(rafId);
+      wakeLoopRef.current = () => {};
+      unsubscribeInput();
+      ro.disconnect();
+      window.removeEventListener('pointermove', handlePointerMove);
+      enhancer?.dispose();
+      enhancer = null;
+    };
+  }, [
+    reducedMotion,
+    budget.dprCap,
+    budget.smoothingQuality,
+    budget.enableHeroEnhancer,
+    budget.enableFrameBlend,
+    budget.tier,
+  ]);
+
+  const activeChapter = MEDIA_CHAPTERS[activeIndex] ?? MEDIA_CHAPTERS[0];
+  const nextChapter = MEDIA_CHAPTERS[activeIndex + 1] ?? null;
+  const activeRuntime = runtimesRef.current[activeIndex];
+  const activeMediaMode = activeRuntime && activeRuntime.frameCount > 0 ? 'frames' : 'poster';
+
+  return (
+    <section
+      ref={trackRef}
+      data-continuous-track="true"
+      data-testid="continuous-showcase"
+      data-active-chapter={activeChapter.id}
+      data-chapter-index={activeChapter.index}
+      data-media-mode={activeMediaMode}
+      data-device-tier={budget.tier}
+      data-hero-enhancer={enhancerMode}
+      className="relative w-full bg-canvas-dark h-[880svh] lg:h-[940svh]"
+    >
+      {/* Seamless Scroll Anchor Markers for #smartphones .. #imoveis (mapped across story track, excluding +100svh curtain handoff) */}
+      {MEDIA_CHAPTERS.map((chapter, idx) => {
+        const anchor = getChapterAnchorProgress(idx, MEDIA_CHAPTERS.length);
+        return (
+          <div
+            key={chapter.id}
+            id={chapter.id}
+            data-testid={`chapter-${chapter.id}`}
+            aria-hidden="true"
+            style={{ top: `calc((100% - 200svh) * ${anchor})` }}
+            className="pointer-events-none absolute left-0 w-px h-px"
+          />
+        );
+      })}
+
+      {/* Single Pinned 100svh Cinema Viewport */}
+      <div
+        ref={stageRef}
+        className="sticky top-0 w-full h-[100svh] overflow-hidden bg-canvas-dark"
+      >
+        {/* Unified 2D Cinema Canvas with 4 Bespoke Geometric Transitions */}
+        <canvas
+          ref={canvasRef}
+          aria-hidden="true"
+          className="absolute inset-0 z-0 w-full h-full block pointer-events-none"
+        />
+
+        {/* Adaptive GPU Contrast-Adaptive Sharpening (CAS) Presenter Layer */}
+        <canvas
+          ref={glCanvasRef}
+          data-testid="hero-cas-canvas"
+          aria-hidden="true"
+          style={{ display: 'none' }}
+          className="absolute inset-0 z-0 w-full h-full block pointer-events-none"
+        />
+
+        {/* Subtle Atmospheric Studio Glow Shifting Quietly Per Chapter */}
+        <div
+          aria-hidden="true"
+          style={{ background: AMBIENT_GLOWS[activeChapter.ambientHue] }}
+          className="pointer-events-none absolute inset-0 z-10 transition-opacity duration-700"
+        />
+
+        {/* Top Dark Studio Veil (22% viewport height) concealing bright studio ceiling light & protecting Header */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute top-0 inset-x-0 z-20 h-[22svh] min-h-[154px] max-h-[224px] top-studio-scrim"
+        />
+
+        {/* Unified HUD Overlay (Desktop Left Anchor + Mobile Multi-Layer Bottom Scrim) */}
+        <div className="pointer-events-none absolute inset-0 z-20 flex flex-col justify-end lg:justify-between">
+          <div className="hidden lg:block h-24 shrink-0" />
+
+          {/* Desktop Center-Left Copy + Opposite Near-Center CTA Button */}
+          <div className="hidden lg:flex max-w-[1440px] w-full mx-auto px-12 my-auto box-border">
+            <div className="relative w-full min-h-[260px]">
+              {MEDIA_CHAPTERS.map((chapter, idx) => {
+                const ctaUrl = resolveChapterCtaUrl(chapter, vipUrl);
+                const isCurrent = idx === activeIndex;
+                return (
+                  <div
+                    key={chapter.id}
+                    ref={(el) => {
+                      desktopCopyRefs.current[idx] = el;
+                    }}
+                    aria-hidden={!isCurrent}
+                    style={{
+                      opacity: idx === 0 ? 1 : 0,
+                      visibility: idx === 0 ? 'visible' : 'hidden',
+                      pointerEvents: idx === 0 ? 'auto' : 'none',
+                    }}
+                    className="absolute inset-x-0 top-1/2 -translate-y-1/2 flex items-center pr-14"
+                  >
+                    <div className="w-[48%] max-w-xl shrink-0 pr-6 lg:translate-y-7 xl:translate-y-9">
+                      <h2
+                        ref={(el) => {
+                          desktopTitleRefs.current[idx] = el;
+                        }}
+                        style={{ textWrap: 'balance' }}
+                        className="font-display font-bold uppercase text-[2.75rem] xl:text-[3.45rem] leading-[1.05] tracking-[0.07em] text-ivory"
+                      >
+                        {renderBrandLogotypeTitle(chapter)}
+                      </h2>
+
+                      <div
+                        ref={(el) => {
+                          desktopSubRefs.current[idx] = el;
+                        }}
+                      >
+                        <p
+                          className={
+                            chapter.id === 'imoveis'
+                              ? 'mt-4 font-sans text-[14px] sm:text-[15px] leading-[1.42] tracking-[0.005em] font-normal text-[#A1A6B3] max-w-[36ch] [text-wrap:pretty] antialiased'
+                              : 'mt-4 font-sans text-[15px] leading-[1.48] tracking-[0.005em] font-normal text-[#A1A6B3] max-w-[34ch] [text-wrap:pretty] antialiased'
+                          }
+                        >
+                          {renderCleanSansTagline(chapter)}
+                        </p>
+                      </div>
+                    </div>
+
+                    <div className="flex-1 flex items-center justify-start pl-6 xl:pl-12 pt-36 xl:pt-44">
+                      <a
+                        ref={(el) => {
+                          desktopCtaRefs.current[idx] = el;
+                        }}
+                        href={ctaUrl}
+                        target="_blank"
+                        rel="noopener noreferrer"
+                        aria-label={chapter.inquiryLabel}
+                        data-cta-target={chapter.ctaTarget}
+                        data-cta-style={chapter.ctaStyle}
+                        tabIndex={isCurrent ? 0 : -1}
+                        className={
+                          chapter.ctaStyle === 'icon'
+                            ? 'group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory focus-ivory'
+                            : 'group btn-glass min-h-[46px] pl-6 pr-5 rounded-full inline-flex items-center justify-center gap-2 font-sans text-[14px] font-medium text-ivory whitespace-nowrap focus-ivory'
+                        }
+                      >
+                        {chapter.ctaStyle === 'text' ? <span>{chapter.inquiryLabel}</span> : null}
+                        <ArrowUpRight
+                          className={
+                            chapter.ctaStyle === 'icon'
+                              ? 'w-5 h-5 shrink-0 text-ivory transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                              : 'w-4 h-4 shrink-0 text-ivory/80 transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                          }
+                          strokeWidth={2}
+                          aria-hidden="true"
+                        />
+                      </a>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+
+          {/* Multi-Layer Bottom Reading Safe-Zone Scrim + Mobile HUD */}
+          <div
+            ref={bottomHudRef}
+            className="bottom-studio-scrim w-full max-w-full pt-24 pb-safe-stage md:pb-8 box-border will-change-opacity"
+          >
+            <div className="w-full max-w-[1440px] mx-auto px-5 sm:px-8 md:px-12 box-border">
+              <div className="lg:hidden relative w-full max-w-full min-h-[168px] sm:min-h-[184px]">
+                {MEDIA_CHAPTERS.map((chapter, idx) => {
+                  const ctaUrl = resolveChapterCtaUrl(chapter, vipUrl);
+                  const isCurrent = idx === activeIndex;
+                  return (
+                    <div
+                      key={chapter.id}
+                      ref={(el) => {
+                        mobileCopyRefs.current[idx] = el;
+                      }}
+                      aria-hidden={!isCurrent}
+                      style={{
+                        opacity: idx === 0 ? 1 : 0,
+                        visibility: idx === 0 ? 'visible' : 'hidden',
+                        pointerEvents: idx === 0 ? 'auto' : 'none',
+                      }}
+                      className="absolute inset-x-0 bottom-0 w-full max-w-full box-border"
+                    >
+                      <div className="pr-4 sm:pr-10">
+                        <h2
+                          ref={(el) => {
+                            mobileTitleRefs.current[idx] = el;
+                          }}
+                          style={{ textWrap: 'balance' }}
+                          className="font-display font-bold uppercase text-[clamp(1.85rem,7.8vw,2.65rem)] leading-[1.06] tracking-[0.065em] text-ivory"
+                        >
+                          {renderBrandLogotypeTitle(chapter)}
+                        </h2>
+
+                        <div
+                          ref={(el) => {
+                            mobileSubRefs.current[idx] = el;
+                          }}
+                        >
+                          <p
+                            className={
+                              chapter.id === 'imoveis'
+                                ? 'mt-2 font-sans text-[14px] sm:text-[15px] leading-[1.42] tracking-[0.005em] font-normal text-[#A1A6B3] max-w-[36ch] [text-wrap:pretty] antialiased'
+                                : 'mt-2 font-sans text-[15px] leading-[1.48] tracking-[0.005em] font-normal text-[#A1A6B3] max-w-[34ch] [text-wrap:pretty] antialiased'
+                            }
+                          >
+                            {renderCleanSansTagline(chapter)}
+                          </p>
+                        </div>
+                      </div>
+
+                      <div
+                        ref={(el) => {
+                          mobileCtaRefs.current[idx] = el;
+                        }}
+                        className="mt-1 sm:mt-2 w-full flex items-center justify-end pr-6 sm:pr-14 will-change-transform"
+                      >
+                        <a
+                          href={ctaUrl}
+                          target="_blank"
+                          rel="noopener noreferrer"
+                          aria-label={chapter.inquiryLabel}
+                          data-cta-target={chapter.ctaTarget}
+                          data-cta-style={chapter.ctaStyle}
+                          tabIndex={isCurrent ? 0 : -1}
+                          className={
+                            chapter.ctaStyle === 'icon'
+                              ? 'group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory focus-ivory'
+                              : 'group btn-glass min-h-[46px] pl-5 pr-4 rounded-full inline-flex items-center justify-center gap-2 font-sans text-[14px] font-medium text-ivory whitespace-nowrap focus-ivory'
+                          }
+                        >
+                          {chapter.ctaStyle === 'text' ? <span>{chapter.inquiryLabel}</span> : null}
+                          <ArrowUpRight
+                            className={
+                              chapter.ctaStyle === 'icon'
+                                ? 'w-5 h-5 shrink-0 text-ivory transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                                : 'w-4 h-4 shrink-0 text-ivory/85 transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
+                            }
+                            strokeWidth={2}
+                            aria-hidden="true"
+                          />
+                        </a>
+                      </div>
+                    </div>
+                  );
+                })}
+              </div>
+
+              {/* Live 1px Chapter Progress Hairline + Clean Advance Cue (exits independently ahead of rising white sheet) */}
+              <div
+                ref={bottomCueRef}
+                className="mt-4 lg:mt-0 relative pt-3 lg:pt-0 will-change-transform"
+              >
+                <div
+                  aria-hidden="true"
+                  className="lg:hidden absolute top-0 inset-x-0 h-px bg-white/10 overflow-hidden"
+                >
+                  <div
+                    ref={liveProgressBarRef}
+                    style={{ transformOrigin: 'left center', transform: 'scaleX(0.02)' }}
+                    className="w-full h-full bg-ivory/80 will-change-transform"
+                  />
+                </div>
+
+                <div className="flex items-center justify-between lg:justify-center">
+                  <span className="lg:hidden font-sans text-[12px] text-stone select-none">
+                    {activeIndex === 0 ? activeChapter.scrollCue : 'A seguir'}
+                  </span>
+
+                  <button
+                    type="button"
+                    onClick={() => onSelectTarget(nextChapter ? nextChapter.id : 'presenca')}
+                    data-testid="mobile-next-chapter"
+                    className="pointer-events-auto lg:hidden min-h-[44px] -my-2 pl-3 inline-flex items-center gap-1.5 font-sans text-[12.5px] font-medium text-ivory touch-press focus-ivory cursor-pointer whitespace-nowrap"
+                  >
+                    <span>{nextChapter ? nextChapter.title : 'Quem somos'}</span>
+                    <ArrowDown className="w-3.5 h-3.5 text-stone" aria-hidden="true" />
+                  </button>
+
+                  <span className="hidden lg:inline font-sans text-[12.5px] text-stone/80 select-none">
+                    {activeChapter.scrollCue}
+                  </span>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* Permanent subtle bottom edge melt to #0D0E10 (sits beneath z-20 HUD copy/buttons) + full-stage obsidian depth veil during white sheet entry */}
+        <div
+          aria-hidden="true"
+          className="pointer-events-none absolute inset-x-0 bottom-0 z-[15] h-[18svh] min-h-[112px] max-h-[180px] showcase-exit-feather opacity-95"
+        />
+        <div
+          ref={exitVeilRef}
+          aria-hidden="true"
+          style={{ opacity: 0 }}
+          className="pointer-events-none absolute inset-0 z-[16] bg-[#0D0E10]"
+        />
+      </div>
+    </section>
+  );
+}

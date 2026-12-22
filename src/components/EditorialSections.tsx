@@ -1,0 +1,715 @@
+import { useCallback, useEffect, useRef, useState } from 'react';
+import {
+  MapPin,
+  MessageCircle,
+  Plus,
+  Store,
+  Users,
+  type LucideIcon,
+} from 'lucide-react';
+import {
+  CLOSING_STEPS,
+  FAQ_ITEMS,
+  MEDIA_CHAPTERS,
+  PRESENCE_PILLARS,
+  PRESENCE_SECTION,
+  type ChapterId,
+} from '../data/chapters';
+import { preventTextOrphan } from '../utils/typography';
+
+interface EditorialSectionsProps {
+  enableReveals?: boolean;
+  onSelectChapter?: (chapterId: ChapterId) => void;
+}
+
+const SECONDARY_PILLAR_ICONS: readonly LucideIcon[] = [Users, MessageCircle];
+
+function renderAnchorBody(
+  text: string,
+  anchor: string,
+  surface: 'light' | 'dark',
+  nowrapAnchor = false
+) {
+  const idx = anchor ? text.indexOf(anchor) : -1;
+  if (idx === -1) return preventTextOrphan(text);
+  const before = text.slice(0, idx);
+  const after = text.slice(idx + anchor.length);
+  const focusClass = [
+    'font-medium',
+    surface === 'dark' ? 'text-[#F8F8F6]' : 'text-[#0D0E10]',
+    nowrapAnchor ? 'whitespace-nowrap' : '',
+  ]
+    .filter(Boolean)
+    .join(' ');
+  return (
+    <>
+      {before}
+      <span className={focusClass}>{anchor}</span>
+      {after ? preventTextOrphan(after) : null}
+    </>
+  );
+}
+
+const PRESENCE_SUMMARY_ANCHOR = 'quem responde pelo produto';
+
+const PILLAR_COMPACT_COPY: Record<string, string> = {
+  'loja-fisica':
+    'Existimos fora da internet. Se precisar de conferir o artigo ou tratar de suporte depois da compra, tem morada certa onde ir.',
+  'grupo-vip':
+    'Eletrodomésticos e stock novo a bom preço, antes de esgotar.',
+  'atendimento-humano':
+    'Sem intermediários. Feche direto com a nossa equipa.',
+};
+
+const PILLAR_BODY_ANCHORS: Record<string, { text: string; nowrap?: boolean }> = {
+  'loja-fisica': { text: 'tem morada certa onde ir' },
+  'grupo-vip': { text: 'bom preço', nowrap: true },
+  'atendimento-humano': { text: 'a nossa equipa', nowrap: true },
+};
+
+const STEP_BODY_ANCHORS: readonly string[] = [
+  'o melhor valor',
+  'o preço final fechado',
+  'depois de testar',
+];
+
+const FAQ_ANSWER_OVERRIDES: Record<string, string> = {
+  'loja-fisica':
+    'Trabalhamos com loja física na Cidade de Maputo e pagamento após verificação também na Matola. Em caso de dúvida ou assistência, responde sempre a mesma equipa.',
+};
+
+const FAQ_BODY_ANCHORS: Record<string, string> = {
+  'loja-fisica': 'pagamento após verificação',
+  precos: 'o valor mais atualizado',
+  'mais-produtos': 'garante prioridade',
+  'pagamento-entrega': 'paga no ato da entrega',
+};
+
+/**
+ * High-contrast Studio White (#F8F8F6) editorial block sandwiched cleanly
+ * between dark Chapter 05 (Casas) and dark Chapter 06 (Contacto).
+ * Four distinct structural patterns to eliminate card/carousel repetition:
+ *  1. Quem somos: Asymmetric 1+2 Bento Grid
+ *  2. Como funciona: Open Vertical Timeline with scroll-linked progress track
+ *  3. Categorias: Single Compact Horizontal Chip Rail with right fade
+ *  4. Dúvidas frequentes: Minimal Hairline Accordion with active surface lift
+ */
+export function EditorialSections({
+  enableReveals = true,
+  onSelectChapter,
+}: EditorialSectionsProps) {
+  const containerRef = useRef<HTMLDivElement | null>(null);
+  const timelineRef = useRef<HTMLOListElement | null>(null);
+  const timelineFillRef = useRef<HTMLDivElement | null>(null);
+  const dotRefs = useRef<Array<HTMLSpanElement | null>>([]);
+
+  const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
+  const [timelineMetrics, setTimelineMetrics] = useState<{
+    top: number;
+    height: number;
+    thresholds: number[];
+  }>({
+    top: 9,
+    height: 0,
+    thresholds: [0, 0.5, 1],
+  });
+  const [timelineProgress, setTimelineProgress] = useState<number>(0);
+
+  const handleSelectCategory = useCallback(
+    (chapterId: ChapterId) => {
+      if (onSelectChapter) {
+        onSelectChapter(chapterId);
+        return;
+      }
+      document.getElementById(chapterId)?.scrollIntoView({ behavior: 'smooth' });
+    },
+    [onSelectChapter]
+  );
+
+  // One-shot IntersectionObserver per section: fires smooth staggered GPU reveals once, then disconnects.
+  useEffect(() => {
+    const root = containerRef.current;
+    if (!root) return;
+
+    const sections = Array.from(root.querySelectorAll<HTMLElement>('.ed-section'));
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    if (!enableReveals || prefersReducedMotion || typeof IntersectionObserver === 'undefined') {
+      sections.forEach((sec) => {
+        sec.dataset.revealed = 'true';
+      });
+      return;
+    }
+
+    const observer = new IntersectionObserver(
+      (entries) => {
+        for (const entry of entries) {
+          if (entry.isIntersecting) {
+            const target = entry.target as HTMLElement;
+            target.dataset.revealed = 'true';
+            observer.unobserve(target);
+          }
+        }
+      },
+      { rootMargin: '0px 0px -8% 0px', threshold: 0.08 }
+    );
+
+    sections.forEach((sec) => observer.observe(sec));
+    return () => observer.disconnect();
+  }, [enableReveals]);
+
+  // Measure exact dot centers via layout offsets (immune to reveal CSS transforms)
+  // & update subtle scroll-driven timeline fill (respects prefers-reduced-motion)
+  useEffect(() => {
+    const listEl = timelineRef.current;
+    if (!listEl) return;
+
+    const prefersReducedMotion =
+      typeof window !== 'undefined' &&
+      window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
+
+    let latestTop = 9;
+    let latestHeight = 0;
+
+    const getOffsetTopInList = (el: HTMLElement, ancestor: HTMLElement): number => {
+      let top = 0;
+      let curr: HTMLElement | null = el;
+      while (curr && curr !== ancestor) {
+        top += curr.offsetTop;
+        curr = curr.offsetParent as HTMLElement | null;
+      }
+      return top;
+    };
+
+    const measure = () => {
+      const dots = dotRefs.current.filter((d): d is HTMLSpanElement => d !== null);
+      if (dots.length < 2) return;
+      const centers = dots.map((dot) => getOffsetTopInList(dot, listEl) + dot.offsetHeight * 0.5);
+      const top = centers[0];
+      const height = Math.max(0, centers[centers.length - 1] - top);
+      const thresholds =
+        height > 0 ? centers.map((c) => Math.max(0, Math.min(1, (c - top) / height))) : [0, 0.5, 1];
+      latestTop = top;
+      latestHeight = height;
+      setTimelineMetrics((prev) =>
+        Math.abs(prev.top - top) < 0.5 && Math.abs(prev.height - height) < 0.5
+          ? prev
+          : { top, height, thresholds }
+      );
+    };
+
+    let rafId = 0;
+    let isTimelineNear = false;
+    const syncScrollProgress = () => {
+      rafId = 0;
+      if (prefersReducedMotion) {
+        if (timelineFillRef.current) {
+          timelineFillRef.current.style.transform = 'scaleY(0)';
+        }
+        setTimelineProgress(0);
+        return;
+      }
+
+      if (latestHeight <= 0) return;
+      const listRect = listEl.getBoundingClientRect();
+      const firstCenter = listRect.top + latestTop;
+      const triggerY = window.innerHeight * 0.62;
+      const raw = (triggerY - firstCenter) / latestHeight;
+      const clamped = Math.max(0, Math.min(1, raw));
+
+      if (timelineFillRef.current) {
+        timelineFillRef.current.style.transform = `scaleY(${clamped.toFixed(4)})`;
+      }
+      setTimelineProgress((prev) => {
+        if (clamped === 0 || clamped === 1) return prev === clamped ? prev : clamped;
+        return Math.abs(prev - clamped) > 0.005 ? clamped : prev;
+      });
+    };
+
+    const scheduleSync = () => {
+      if (!isTimelineNear || rafId !== 0) return;
+      rafId = window.requestAnimationFrame(syncScrollProgress);
+    };
+
+    const proximityIo =
+      typeof IntersectionObserver !== 'undefined'
+        ? new IntersectionObserver(
+            ([entry]) => {
+              isTimelineNear = Boolean(entry?.isIntersecting);
+              if (isTimelineNear) {
+                syncScrollProgress();
+              }
+            },
+            { rootMargin: '60% 0px 60% 0px' }
+          )
+        : null;
+    if (proximityIo) {
+      proximityIo.observe(listEl);
+    } else {
+      isTimelineNear = true;
+    }
+
+    measure();
+    syncScrollProgress();
+
+    const ro =
+      typeof ResizeObserver !== 'undefined'
+        ? new ResizeObserver(() => {
+            measure();
+            if (isTimelineNear) scheduleSync();
+          })
+        : null;
+    ro?.observe(listEl);
+
+    const handleResize = () => {
+      measure();
+      if (isTimelineNear) scheduleSync();
+    };
+
+    window.addEventListener('scroll', scheduleSync, { passive: true });
+    window.addEventListener('resize', handleResize, { passive: true });
+
+    return () => {
+      if (rafId !== 0) window.cancelAnimationFrame(rafId);
+      proximityIo?.disconnect();
+      ro?.disconnect();
+      window.removeEventListener('scroll', scheduleSync);
+      window.removeEventListener('resize', handleResize);
+    };
+  }, []);
+
+  const [featuredPillar, ...secondaryPillars] = PRESENCE_PILLARS;
+
+  return (
+    <div
+      ref={containerRef}
+      data-testid="editorial-light-block"
+      className="relative -mt-px w-full bg-[#F8F8F6] text-[#0D0E10] font-editorial-body rounded-t-[28px] rounded-b-[28px] shadow-[0_-14px_36px_rgba(0,0,0,0.42)] overflow-x-clip"
+    >
+      {/* =====================================================================
+          1. QUEM SOMOS (#presenca) — Asymmetric 1+2 Bento Grid
+      ===================================================================== */}
+      <section
+        id="presenca"
+        data-testid="section-presenca"
+        data-revealed="false"
+        className="ed-section relative w-full pt-18 pb-12 sm:pt-20 md:pt-24 md:pb-16 scroll-mt-0 overflow-x-clip"
+      >
+        <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
+            {/* Editorial Intro Statement */}
+            <div className="lg:col-span-5 flex flex-col justify-between">
+              <div className="ed-text-in flex items-center justify-between gap-3">
+                <p className="font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
+                  {PRESENCE_SECTION.kicker}
+                </p>
+                <span className="inline-flex items-center gap-1.5 text-[11.5px] font-normal tabular-nums text-[#525660] whitespace-nowrap antialiased">
+                  <MapPin
+                    className="w-3.5 h-3.5 text-[#525660] shrink-0"
+                    strokeWidth={1.5}
+                    aria-hidden="true"
+                  />
+                  Cidade de Maputo
+                </span>
+              </div>
+
+              <h2
+                style={{ transitionDelay: '50ms' }}
+                className="ed-text-in mt-3 font-editorial-display font-medium text-[1.92rem] sm:text-[2.55rem] lg:text-[2.9rem] leading-[1.07] tracking-[-0.032em] antialiased"
+              >
+                <span className="block text-[#0D0E10]">
+                  Mais segurança e menos risco
+                </span>
+                <span className="block font-normal text-[#525660]">
+                  na hora de comprar.
+                </span>
+              </h2>
+
+              <p
+                style={{ transitionDelay: '105ms' }}
+                className="ed-text-in mt-3.5 lg:mt-4 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.55] text-[#525660] max-w-[44ch] antialiased"
+              >
+                {renderAnchorBody(PRESENCE_SECTION.summary, PRESENCE_SUMMARY_ANCHOR, 'light')}
+              </p>
+            </div>
+
+            {/* Asymmetric Bento Grid (1 + 2) */}
+            <div
+              data-testid="presenca-bento-grid"
+              className="lg:col-span-7 grid grid-cols-2 gap-3 items-stretch"
+            >
+              {/* Card 01 · Loja Física (Full-width Dark Anchor) */}
+              {featuredPillar && (
+                <article
+                  data-testid="bento-card-01"
+                  style={{ transitionDelay: '115ms' }}
+                  className="ed-card-in col-span-2 rounded-[24px] bg-[#0D0E10] text-[#F8F8F6] p-5 sm:p-6 lg:p-7 flex flex-col justify-between gap-5"
+                >
+                  <div className="flex items-center justify-between gap-3">
+                    <span className="font-editorial-body text-[11.5px] font-normal tabular-nums tracking-[0.06em] text-[#8E93A0] antialiased">
+                      01
+                    </span>
+                    <Store
+                      aria-hidden="true"
+                      className="w-[18px] h-[18px] text-[#8E93A0] shrink-0"
+                      strokeWidth={1.5}
+                    />
+                  </div>
+
+                  <div>
+                    <h3 className="font-editorial-display font-medium text-[1.22rem] sm:text-[1.4rem] lg:text-[1.5rem] leading-[1.16] tracking-[-0.024em] text-[#F8F8F6] antialiased">
+                      {featuredPillar.title}
+                    </h3>
+                    <p
+                      style={{ textWrap: 'pretty' }}
+                      className="mt-2 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.52] text-[#A1A6B3] max-w-[46ch] antialiased"
+                    >
+                      {renderAnchorBody(
+                        PILLAR_COMPACT_COPY[featuredPillar.id] ?? featuredPillar.description,
+                        PILLAR_BODY_ANCHORS[featuredPillar.id]?.text ?? '',
+                        'dark',
+                        PILLAR_BODY_ANCHORS[featuredPillar.id]?.nowrap
+                      )}
+                    </p>
+                  </div>
+                </article>
+              )}
+
+              {/* Cards 02 & 03 · Side-by-side Equal-Height Tiles */}
+              {secondaryPillars.map((pillar, idx) => {
+                const IconComponent = SECONDARY_PILLAR_ICONS[idx] ?? MessageCircle;
+                const isStone = idx === 1;
+                const anchorConfig = PILLAR_BODY_ANCHORS[pillar.id];
+                return (
+                  <article
+                    key={pillar.id}
+                    data-testid={`bento-card-0${idx + 2}`}
+                    style={{ transitionDelay: `${180 + idx * 65}ms` }}
+                    className={`ed-card-in col-span-1 h-full rounded-[20px] px-4 py-5 sm:p-5 flex flex-col justify-start text-[#0D0E10] ${
+                      isStone
+                        ? 'bg-[#EAEAE6] border border-[#0D0E10]/6'
+                        : 'bg-white border border-[#0D0E10]/12 shadow-[0_1px_2px_rgba(13,14,16,0.03)]'
+                    }`}
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <span className="font-editorial-body text-[11.5px] font-normal tabular-nums tracking-[0.06em] text-[#525660] antialiased">
+                        0{idx + 2}
+                      </span>
+                      <IconComponent
+                        aria-hidden="true"
+                        className="w-4 h-4 text-[#525660] shrink-0"
+                        strokeWidth={1.5}
+                      />
+                    </div>
+
+                    <div className="mt-4 flex flex-col">
+                      <h3 className="min-h-[2.6em] font-editorial-display font-medium text-[15px] sm:text-[1.06rem] leading-[1.24] tracking-[-0.02em] text-[#0D0E10] antialiased">
+                        {pillar.title}
+                      </h3>
+                      <p
+                        style={{ textWrap: 'pretty' }}
+                        className="mt-1.5 font-editorial-body text-[13.5px] sm:text-[14px] font-normal leading-[1.48] text-[#525660] antialiased"
+                      >
+                        {renderAnchorBody(
+                          PILLAR_COMPACT_COPY[pillar.id] ?? pillar.description,
+                          anchorConfig?.text ?? '',
+                          'light',
+                          anchorConfig?.nowrap
+                        )}
+                      </p>
+                    </div>
+                  </article>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          2. COMO FUNCIONA (#processo) — Open Vertical Timeline with Scroll Fill
+      ===================================================================== */}
+      <section
+        id="processo"
+        data-testid="section-processo"
+        data-revealed="false"
+        className="ed-section relative w-full py-12 md:py-16 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip"
+      >
+        <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
+            {/* Section Title */}
+            <div className="lg:col-span-5">
+              <p className="ed-text-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
+                Como funciona
+              </p>
+              <h2
+                style={{ transitionDelay: '55ms' }}
+                className="ed-text-in mt-2 font-editorial-display font-medium text-[1.82rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
+              >
+                <span className="block text-[#0D0E10]">
+                  Compra clara e risco reduzido
+                </span>
+                <span className="block font-normal text-[#525660]">
+                  do início ao fim.
+                </span>
+              </h2>
+            </div>
+
+            {/* Open Vertical Timeline */}
+            <ol
+              ref={timelineRef}
+              data-testid="processo-timeline"
+              className="relative lg:col-span-7 flex flex-col"
+            >
+              {/* Continuous Base Track + Scroll-Linked Dark Progress Fill */}
+              {timelineMetrics.height > 0 && (
+                <div
+                  aria-hidden="true"
+                  style={{
+                    top: `${timelineMetrics.top}px`,
+                    height: `${timelineMetrics.height}px`,
+                  }}
+                  className="pointer-events-none absolute left-[8.25px] w-[1.5px] bg-[#0D0E10]/14 overflow-hidden"
+                >
+                  <div
+                    ref={timelineFillRef}
+                    data-testid="timeline-progress-fill"
+                    style={{
+                      transformOrigin: 'top center',
+                      transform: `scaleY(${timelineProgress.toFixed(4)})`,
+                    }}
+                    className="w-full h-full bg-[#0D0E10] will-change-transform motion-reduce:hidden"
+                  />
+                </div>
+              )}
+
+              {CLOSING_STEPS.map((step, idx) => {
+                const isLast = idx === CLOSING_STEPS.length - 1;
+                const threshold = timelineMetrics.thresholds[idx] ?? idx / 2;
+                const isReached = idx === 0 || timelineProgress >= threshold - 0.04;
+                return (
+                  <li
+                    key={step.index}
+                    data-timeline-step={idx}
+                    style={{ transitionDelay: `${90 + idx * 65}ms` }}
+                    className={`ed-text-in grid grid-cols-[1.75rem_1fr] gap-x-3 ${
+                      isLast ? 'pb-0' : 'pb-7'
+                    }`}
+                  >
+                    {/* Left Track Column: 10px Node with Clean #F8F8F6 Ring Break */}
+                    <div className="relative flex justify-start">
+                      <span
+                        ref={(el) => {
+                          dotRefs.current[idx] = el;
+                        }}
+                        aria-hidden="true"
+                        className={`relative z-10 ml-[4px] mt-[3px] h-2.5 w-2.5 rounded-full shrink-0 ring-4 ring-[#F8F8F6] transition-colors duration-300 motion-reduce:transition-none ${
+                          isReached
+                            ? 'bg-[#0D0E10] border border-[#0D0E10]'
+                            : 'bg-[#F8F8F6] border-[1.5px] border-[#0D0E10]/35'
+                        }`}
+                      />
+                    </div>
+
+                    {/* Right Content Column */}
+                    <div>
+                      <span
+                        className={`block font-editorial-body text-[11.5px] tabular-nums tracking-[0.06em] leading-none transition-colors duration-200 antialiased ${
+                          isReached
+                            ? 'font-medium text-[#0D0E10]'
+                            : 'font-normal text-[#525660]'
+                        }`}
+                      >
+                        {step.index}
+                      </span>
+                      <h3 className="mt-1.5 font-editorial-display font-medium text-[1.12rem] sm:text-[1.24rem] leading-[1.2] tracking-[-0.02em] text-[#0D0E10] antialiased">
+                        {step.title}
+                      </h3>
+                      <p
+                        style={{ textWrap: 'pretty' }}
+                        className="mt-1.5 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.55] text-[#525660] max-w-[52ch] antialiased"
+                      >
+                        {renderAnchorBody(step.description, STEP_BODY_ANCHORS[idx] ?? '', 'light')}
+                      </p>
+                    </div>
+                  </li>
+                );
+              })}
+            </ol>
+          </div>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          3. CATEGORIAS — Compact Horizontal Chip Rail with Soft Right Fade
+      ===================================================================== */}
+      <section
+        id="categorias"
+        data-testid="section-categorias"
+        data-revealed="false"
+        aria-labelledby="categorias-heading"
+        className="ed-section relative w-full py-8 md:py-10 border-t border-[#0D0E10]/8 overflow-x-clip"
+      >
+        <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-3.5 lg:gap-12 items-center">
+            <div className="lg:col-span-5">
+              <p
+                id="categorias-heading"
+                className="ed-text-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased"
+              >
+                Categorias
+              </p>
+            </div>
+
+            <div className="ed-text-in lg:col-span-7 -mx-5 sm:-mx-8 md:-mx-12 lg:mx-0">
+              <nav
+                aria-label="Navegar por categorias"
+                data-testid="categorias-rail"
+                className="no-scrollbar flex gap-2.5 overflow-x-auto snap-x snap-proximity scroll-pl-5 sm:scroll-pl-8 md:scroll-pl-12 lg:scroll-pl-0 px-5 sm:px-8 md:px-12 lg:px-0 py-0.5 [mask-image:linear-gradient(to_right,black_88%,transparent_100%)] lg:[mask-image:none]"
+              >
+                {MEDIA_CHAPTERS.map((chapter) => (
+                  <button
+                    key={chapter.id}
+                    type="button"
+                    data-category-chip={chapter.id}
+                    onClick={() => handleSelectCategory(chapter.id)}
+                    className="group whitespace-nowrap shrink-0 snap-start min-h-[44px] px-4 py-2.5 rounded-full border border-[#0D0E10]/12 bg-white text-[#0D0E10] inline-flex items-center gap-2 cursor-pointer focus-ink transition-colors duration-150 hover:border-[#0D0E10]/30 active:bg-[#0D0E10] active:text-[#F8F8F6] active:border-[#0D0E10] active:scale-[0.98]"
+                  >
+                    <span className="text-[11px] font-normal tabular-nums text-[#525660] group-active:text-[#A1A6B3] transition-colors antialiased">
+                      {chapter.index}
+                    </span>
+                    <span className="font-editorial-display text-[14px] font-medium leading-none antialiased">
+                      {chapter.title}
+                    </span>
+                    <span
+                      aria-hidden="true"
+                      className="text-[11px] leading-none text-[#525660] group-active:text-[#F8F8F6] transition-colors"
+                    >
+                      ↗
+                    </span>
+                  </button>
+                ))}
+              </nav>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      {/* =====================================================================
+          4. DÚVIDAS FREQUENTES (#duvidas) — Minimal Hairline Accordion
+      ===================================================================== */}
+      <section
+        id="duvidas"
+        data-testid="section-duvidas"
+        data-revealed="false"
+        className="ed-section relative w-full pt-12 pb-16 md:pt-16 md:pb-20 border-t border-[#0D0E10]/8 scroll-mt-16 overflow-x-clip"
+      >
+        <div className="max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 lg:pr-24 box-border">
+          <div className="grid grid-cols-1 lg:grid-cols-12 gap-7 lg:gap-12 items-start">
+            {/* Section Title */}
+            <div className="lg:col-span-5">
+              <p className="ed-text-in font-editorial-body text-[11.5px] font-normal uppercase tracking-[0.14em] text-[#525660] antialiased">
+                Dúvidas frequentes
+              </p>
+              <h2
+                style={{ transitionDelay: '55ms' }}
+                className="ed-text-in mt-2 font-editorial-display font-medium text-[1.85rem] sm:text-[2.45rem] lg:text-[2.8rem] leading-[1.07] tracking-[-0.032em] antialiased"
+              >
+                <span className="block text-[#0D0E10]">
+                  Segurança e respostas
+                </span>
+                <span className="block font-normal text-[#525660]">
+                  antes de comprar.
+                </span>
+              </h2>
+            </div>
+
+            {/* Hairline Accordion with Active Surface Distinction */}
+            <div
+              data-testid="faq-accordion"
+              style={{ transitionDelay: '90ms' }}
+              className={`ed-text-in lg:col-span-7 ${
+                openFaqIdx === 0 ? '' : 'border-t border-[#0D0E10]/10'
+              }`}
+            >
+              {FAQ_ITEMS.map((item, idx) => {
+                const isOpen = openFaqIdx === idx;
+                const isBeforeOpen = openFaqIdx !== null && idx === openFaqIdx - 1;
+                const indexLabel = String(idx + 1).padStart(2, '0');
+                const triggerId = `faq-trigger-${item.id}`;
+                const panelId = `faq-panel-${item.id}`;
+                const answerText = FAQ_ANSWER_OVERRIDES[item.id] ?? item.answer;
+                return (
+                  <div
+                    key={item.id}
+                    data-faq-item={idx}
+                    data-open={isOpen ? 'true' : 'false'}
+                    className={`transition-colors duration-200 ${
+                      isOpen
+                        ? `${idx === 0 ? 'mb-1.5' : 'my-1.5'} rounded-2xl bg-white/85 px-[15px] -mx-4 border border-[#0D0E10]/10`
+                        : `${isBeforeOpen ? '' : 'border-b border-[#0D0E10]/10'} bg-transparent`
+                    }`}
+                  >
+                    <button
+                      id={triggerId}
+                      type="button"
+                      aria-expanded={isOpen}
+                      aria-controls={panelId}
+                      onClick={() => setOpenFaqIdx((prev) => (prev === idx ? null : idx))}
+                      className="min-h-[56px] w-full flex items-start justify-between gap-4 text-left py-4 cursor-pointer focus-ink"
+                    >
+                      <span className="flex items-start gap-3 min-w-0">
+                        <span
+                          className={`w-5 pt-[2px] font-editorial-body text-[11.5px] tabular-nums shrink-0 transition-colors duration-200 antialiased ${
+                            isOpen
+                              ? 'font-medium text-[#0D0E10]'
+                              : 'font-normal text-[#525660]'
+                          }`}
+                        >
+                          {indexLabel}
+                        </span>
+                        <span className="font-editorial-display text-[15px] sm:text-[16px] font-medium text-[#0D0E10] leading-[1.35] tracking-[-0.012em] antialiased">
+                          {item.question}
+                        </span>
+                      </span>
+
+                      <Plus
+                        aria-hidden="true"
+                        strokeWidth={1.5}
+                        className={`mt-[2px] w-[18px] h-[18px] shrink-0 transition-all duration-200 motion-reduce:transition-none ${
+                          isOpen
+                            ? 'rotate-45 text-[#0D0E10]'
+                            : 'rotate-0 text-[#525660]'
+                        }`}
+                      />
+                    </button>
+
+                    <div
+                      id={panelId}
+                      role="region"
+                      aria-labelledby={triggerId}
+                      className={`grid transition-[grid-template-rows] duration-[250ms] ease-out motion-reduce:transition-none ${
+                        isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
+                      }`}
+                    >
+                      <div className="overflow-hidden">
+                        <p
+                          style={{ textWrap: 'pretty' }}
+                          className="pb-5 pl-8 pr-6 font-editorial-body text-[14.5px] sm:text-[15px] font-normal leading-[1.55] text-[#525660] max-w-[58ch] antialiased"
+                        >
+                          {renderAnchorBody(answerText, FAQ_BODY_ANCHORS[item.id] ?? '', 'light')}
+                        </p>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        </div>
+      </section>
+    </div>
+  );
+}

@@ -1,0 +1,40 @@
+# Dependências e builds
+node_modules/
+build/
+dist/
+coverage/
+.next/
+.vercel/
+.netlify/
+.cache/
+.vite/
+
+# Variáveis de ambiente
+.env
+.env.*
+!.env.example
+
+# Sistema, editor e logs
+.DS_Store
+Thumbs.db
+*.log
+npm-debug.log*
+yarn-debug.log*
+pnpm-debug.log*
+*.tmp
+*.temp
+tmp/
+.tmp/
+
+# Artefactos locais de verificação / IDE
+.playwright-cli/
+.aistudio/
+.antigravity/
+.vscode/
+
+# Vídeos brutos de origem e pastas temporárias (não sobem para Git/Vercel)
+media-raw/
+public/videos/
+public/video/
+public/assets/aistudio/
+public/frames/celulares/

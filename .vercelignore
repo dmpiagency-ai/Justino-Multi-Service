@@ -1,0 +1,9 @@
+node_modules/
+dist/
+media-raw/
+public/videos/
+.antigravity/
+.aistudio/
+.vscode/
+.git/
+*.log

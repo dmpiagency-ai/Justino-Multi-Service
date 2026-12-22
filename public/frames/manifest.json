@@ -1,0 +1,56 @@
+{
+  "generatedAt": "2026-12-22T14:58:49.992Z",
+  "fps": 15,
+  "chapters": {
+    "smartphones": {
+      "id": "smartphones",
+      "generatedAt": "2026-12-21T13:12:52.313Z",
+      "fps": 15,
+      "frameCount": 60,
+      "framesPath": "/frames/smartphones",
+      "mobileFramesPath": "/frames/smartphones",
+      "posterPath": "/frames/smartphones/poster.webp",
+      "videoPath": null
+    },
+    "viaturas": {
+      "id": "viaturas",
+      "generatedAt": "2026-12-21T13:13:02.895Z",
+      "fps": 15,
+      "frameCount": 60,
+      "framesPath": "/frames/viaturas",
+      "mobileFramesPath": "/frames/viaturas",
+      "posterPath": "/frames/viaturas/poster.webp",
+      "videoPath": null
+    },
+    "gaming": {
+      "id": "gaming",
+      "generatedAt": "2026-12-21T13:13:13.314Z",
+      "fps": 15,
+      "frameCount": 60,
+      "framesPath": "/frames/gaming",
+      "mobileFramesPath": "/frames/gaming",
+      "posterPath": "/frames/gaming/poster.webp",
+      "videoPath": null
+    },
+    "casa-tech": {
+      "id": "casa-tech",
+      "generatedAt": "2026-12-22T10:39:04.299Z",
+      "fps": 11.77,
+      "frameCount": 54,
+      "framesPath": "/frames/casa-tech",
+      "mobileFramesPath": "/frames/casa-tech",
+      "posterPath": "/frames/casa-tech/poster.webp",
+      "videoPath": null
+    },
+    "imoveis": {
+      "id": "imoveis",
+      "generatedAt": "2026-12-22T14:58:49.992Z",
+      "fps": 15,
+      "frameCount": 60,
+      "framesPath": "/frames/imoveis",
+      "mobileFramesPath": "/frames/imoveis",
+      "posterPath": "/frames/imoveis/poster.webp",
+      "videoPath": null
+    }
+  }
+}
