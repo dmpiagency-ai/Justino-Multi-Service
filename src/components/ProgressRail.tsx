@@ -5,18 +5,22 @@ interface ProgressRailProps {
   activeIndex: number;
   isEditorialActive?: boolean;
   isHidden?: boolean;
+  isMobile?: boolean;
+  isPaused?: boolean;
   onSelectChapter: (chapterId: ChapterId) => void;
 }
 
 /**
  * Fixed right-edge vertical progress indicator strictly scoped to the 5 video hero chapters (01–05).
  * Reveals the numeric counter (01 / 05 .. 05 / 05) smoothly alongside each active bar
- * while scrolling, then hides once leaving the video showcase into text sections.
+ * while scrolling or switching chapters, and adapts contrast automatically over light editorial sections.
  */
 export function ProgressRail({
   activeIndex,
   isEditorialActive = false,
   isHidden = false,
+  isMobile = false,
+  isPaused = false,
   onSelectChapter,
 }: ProgressRailProps) {
   const totalFormatted = String(MEDIA_CHAPTERS.length).padStart(2, '0');
@@ -80,21 +84,28 @@ export function ProgressRail({
       aria-hidden={isHidden}
       data-testid="progress-rail"
       data-hidden={isHidden ? 'true' : 'false'}
+      data-surface={isEditorialActive ? 'light' : 'dark'}
+      data-paused={isPaused ? 'true' : 'false'}
       data-scroll-counter={showScrollCounter ? 'visible' : 'hidden'}
-      className={`fixed right-3 sm:right-5 md:right-8 top-1/2 -translate-y-1/2 z-30 flex flex-col items-end h-[38vh] min-h-[200px] max-h-[360px] gap-1.5 transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
+      data-no-stage-tap="true"
+      className={`fixed right-[max(0.625rem,env(safe-area-inset-right))] sm:right-5 md:right-8 top-[44%] lg:top-1/2 -translate-y-1/2 z-30 flex flex-col items-end h-[28vh] min-h-[168px] max-h-[240px] lg:h-[38vh] lg:min-h-[200px] lg:max-h-[360px] gap-1.5 transition-[opacity,transform] duration-300 ease-[cubic-bezier(0.16,1,0.3,1)] ${
         isHidden
           ? 'opacity-0 translate-x-3 pointer-events-none'
           : isEditorialActive
-            ? 'opacity-35 hover:opacity-100 translate-x-0'
+            ? isMobile
+              ? 'opacity-95 translate-x-0'
+              : 'opacity-35 hover:opacity-100 translate-x-0'
             : 'opacity-100 translate-x-0'
       }`}
     >
       {MEDIA_CHAPTERS.map((chapter, idx) => {
         const isActive = idx === activeIndex && !isEditorialActive;
-        const isPast = idx < activeIndex && !isEditorialActive;
-        const isMediaActive = isActive;
+        const isActiveMobileEditorial = idx === activeIndex && isMobile && isEditorialActive;
+        const isHighlighted = isActive || isActiveMobileEditorial;
+        const isMediaActive = isActive && !isMobile;
         const labelText = chapter.title;
         const counterVisible = isActive && showScrollCounter;
+        const showMobilePausedEcho = isMobile && isHighlighted && isPaused;
 
         return (
           <div
@@ -104,12 +115,14 @@ export function ProgressRail({
             <button
               type="button"
               tabIndex={isHidden ? -1 : 0}
+              data-testid={`progress-rail-item-${chapter.index}`}
+              data-active={isHighlighted ? 'true' : 'false'}
               onClick={() => onSelectChapter(chapter.id)}
               aria-label={`Ir para capítulo ${chapter.index}: ${labelText}`}
-              aria-current={isActive ? 'step' : undefined}
-              className="group relative h-full min-w-[44px] pl-6 pr-3 -mr-3 flex items-center justify-end cursor-pointer focus-ivory"
+              aria-current={isHighlighted ? 'step' : undefined}
+              className="group relative h-full min-w-[36px] min-h-[28px] pl-5 pr-2 -mr-2 flex items-center justify-end cursor-pointer focus-ivory"
             >
-              {/* Scroll-animated numeric indicator (01 / 06) emerging right next to each active bar */}
+              {/* Scroll-animated numeric indicator (01 / 05) emerging right next to each active bar */}
               <span
                 aria-hidden="true"
                 data-testid={isActive ? 'progress-counter' : undefined}
@@ -135,14 +148,16 @@ export function ProgressRail({
               </span>
 
               <span
-                className={`relative block h-full rounded-full overflow-hidden transition-colors duration-300 ${
+                className={`relative block h-full rounded-full overflow-hidden origin-center transition-[transform,opacity,background-color] duration-200 ${
+                  showMobilePausedEcho ? 'scale-y-[0.72] opacity-60' : 'scale-y-100 opacity-100'
+                } ${
                   isEditorialActive
-                    ? 'w-[1px] bg-[#0D0E10]/25 group-hover:bg-[#0D0E10]/70'
+                    ? isActiveMobileEditorial
+                      ? 'w-[2px] bg-[#0D0E10]/25'
+                      : 'w-[1.5px] bg-[#0D0E10]/25 group-hover:bg-[#0D0E10]/70'
                     : isActive
-                      ? 'w-[2px] bg-ivory/25'
-                      : isPast
-                        ? 'w-[1px] bg-ivory/45 group-hover:bg-ivory/75'
-                        : 'w-[1px] bg-ivory/20 group-hover:bg-ivory/55'
+                      ? 'w-[2px] bg-white/35'
+                      : 'w-[1.5px] bg-white/35 group-hover:bg-white/75'
                 }`}
               >
                 {isMediaActive ? (
@@ -154,8 +169,19 @@ export function ProgressRail({
                     }}
                     className="block w-full h-full bg-ivory will-change-transform"
                   />
-                ) : isActive ? (
-                  <span aria-hidden="true" className="block w-full h-full bg-ivory" />
+                ) : isHighlighted ? (
+                  <span
+                    aria-hidden="true"
+                    className={`relative block w-full h-full ${
+                      isEditorialActive ? 'bg-[#0D0E10]' : 'bg-[#F8F8F6]'
+                    }`}
+                  >
+                    {/* Discreet Magenta Neo accent cap on active segment */}
+                    <span
+                      aria-hidden="true"
+                      className="block w-full h-[26%] min-h-[6px] bg-[#D91B7A]"
+                    />
+                  </span>
                 ) : null}
               </span>
             </button>

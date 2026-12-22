@@ -3,27 +3,17 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
-  useMemo,
   useRef,
   useState,
 } from 'react';
-import { ArrowDown, ArrowUpRight, ChevronRight, RotateCcw } from 'lucide-react';
+import { ArrowDown, ArrowUpRight } from 'lucide-react';
 import { MEDIA_CHAPTERS, type MediaChapterConfig, type MediaChapterId } from '../data/chapters';
 import { resolveMediaAssetUrl } from '../config/media';
 import { resolveChapterCtaUrl } from '../utils/scrolly';
-import { ScrubHeroVideo } from './ScrubHeroVideo';
 import {
-  MOBILE_END_HOLD_MS,
   MOBILE_HERO_SLIDES,
   clampSlideIndex,
-  computeSlideIndexFromScroll,
-  computeSwipeParallax,
-  computeVideoProgress,
   readConnectionSaveData,
-  resolveSlideVideoLoadState,
-  resolveVideoDurationSec,
-  shouldPlaySlideVideo,
-  shouldTriggerOneShotAutoAdvance,
 } from '../utils/mobileShowcase';
 
 export interface MobileHeroShowcaseHandle {
@@ -34,8 +24,25 @@ interface MobileHeroShowcaseProps {
   vipUrl: string;
   reducedMotion: boolean;
   onActiveChapterChange?: (chapterIndex: number) => void;
+  onPausedChange?: (paused: boolean) => void;
   onScrollToSection: (targetId: string) => void;
 }
+
+interface GestureState {
+  active: boolean;
+  pointerId: number;
+  slideIdx: number;
+  startX: number;
+  startY: number;
+  downAt: number;
+  isCancelledByScroll: boolean;
+  didHoldPause: boolean;
+}
+
+const HOLD_PAUSE_DELAY_MS = 180;
+const AUTO_ADVANCE_DELAY_MS = 300;
+const SCROLL_CANCEL_DY_PX = 10;
+const SCROLL_CANCEL_DX_PX = 16;
 
 const CHAPTER_TAGLINE_EMPHASIS: Record<MediaChapterId, string> = {
   smartphones: 'preço imperdível',
@@ -64,413 +71,184 @@ export const MobileHeroShowcase = forwardRef<
   MobileHeroShowcaseHandle,
   MobileHeroShowcaseProps
 >(function MobileHeroShowcase(
-  { vipUrl, reducedMotion, onActiveChapterChange, onScrollToSection },
+  { vipUrl, reducedMotion, onActiveChapterChange, onPausedChange, onScrollToSection },
   ref
 ) {
   const [activeIndex, setActiveIndex] = useState<number>(0);
+  const [enterEpoch, setEnterEpoch] = useState<number>(0);
   const [isHeroInView, setIsHeroInView] = useState<boolean>(true);
   const [isTabHidden, setIsTabHidden] = useState<boolean>(() =>
     typeof document !== 'undefined' ? document.hidden : false
   );
   const [saveData, setSaveData] = useState<boolean>(readConnectionSaveData);
-  const [hasUserInteracted, setHasUserInteracted] = useState<boolean>(false);
-  const [readyVideos, setReadyVideos] = useState<Record<number, boolean>>({});
-  const [failedVideos, setFailedVideos] = useState<Record<number, boolean>>({});
+  const [saveDataUnlockedSlides, setSaveDataUnlockedSlides] = useState<Record<number, boolean>>({});
+  const [playingSlides, setPlayingSlides] = useState<Record<number, boolean>>({});
   const [endedSlides, setEndedSlides] = useState<Record<number, boolean>>({});
-  const [autoplayBlocked, setAutoplayBlocked] = useState<Record<number, boolean>>({});
+  const [failedSlides, setFailedSlides] = useState<Record<number, boolean>>({});
+  const [blockedSlides, setBlockedSlides] = useState<Record<number, boolean>>({});
+  const [pausedByUserSlides, setPausedByUserSlides] = useState<Record<number, boolean>>({});
+  const [holdingSlideIdx, setHoldingSlideIdx] = useState<number | null>(null);
   const [failedImages, setFailedImages] = useState<Record<string, boolean>>({});
-  const [showCounter, setShowCounter] = useState<boolean>(true);
+  const [playEpochs, setPlayEpochs] = useState<Record<number, number>>({});
 
   const sectionRef = useRef<HTMLElement | null>(null);
-  const trackRef = useRef<HTMLDivElement | null>(null);
-  const slideRefs = useRef<Array<HTMLElement | null>>([]);
-  const videoRefs = useRef<Array<HTMLVideoElement | null>>([]);
-  const barFillRefs = useRef<Array<HTMLSpanElement | null>>([]);
-  const mediaParallaxRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const copyParallaxRefs = useRef<Array<HTMLDivElement | null>>([]);
-  const diagLine1Ref = useRef<HTMLDivElement | null>(null);
-  const diagLine2Ref = useRef<HTMLDivElement | null>(null);
-  const diagLine3Ref = useRef<HTMLDivElement | null>(null);
+  const activeVideoRef = useRef<HTMLVideoElement | null>(null);
+  const scrollParallaxRefs = useRef<Array<HTMLDivElement | null>>([]);
+  const holdTimerRef = useRef<number | null>(null);
+  const advanceTimerRef = useRef<number | null>(null);
+  const gestureRef = useRef<GestureState>({
+    active: false,
+    pointerId: -1,
+    slideIdx: 0,
+    startX: 0,
+    startY: 0,
+    downAt: 0,
+    isCancelledByScroll: false,
+    didHoldPause: false,
+  });
 
   const activeIndexRef = useRef<number>(0);
   activeIndexRef.current = activeIndex;
+  const reducedMotionRef = useRef<boolean>(reducedMotion);
+  reducedMotionRef.current = reducedMotion;
   const isHeroInViewRef = useRef<boolean>(isHeroInView);
   isHeroInViewRef.current = isHeroInView;
   const isTabHiddenRef = useRef<boolean>(isTabHidden);
   isTabHiddenRef.current = isTabHidden;
-  const reducedMotionRef = useRef<boolean>(reducedMotion);
-  reducedMotionRef.current = reducedMotion;
-  const saveDataRef = useRef<boolean>(saveData);
-  saveDataRef.current = saveData;
-  const hasUserInteractedRef = useRef<boolean>(hasUserInteracted);
-  hasUserInteractedRef.current = hasUserInteracted;
-  const failedVideosRef = useRef<Record<number, boolean>>(failedVideos);
-  failedVideosRef.current = failedVideos;
+  const pausedByUserRef = useRef<Record<number, boolean>>(pausedByUserSlides);
+  pausedByUserRef.current = pausedByUserSlides;
   const endedSlidesRef = useRef<Record<number, boolean>>(endedSlides);
   endedSlidesRef.current = endedSlides;
-  const autoplayBlockedRef = useRef<Record<number, boolean>>(autoplayBlocked);
-  autoplayBlockedRef.current = autoplayBlocked;
+  const blockedSlidesRef = useRef<Record<number, boolean>>(blockedSlides);
+  blockedSlidesRef.current = blockedSlides;
+  const saveDataRef = useRef<boolean>(saveData);
+  saveDataRef.current = saveData;
+  const saveDataUnlockedRef = useRef<Record<number, boolean>>(saveDataUnlockedSlides);
+  saveDataUnlockedRef.current = saveDataUnlockedSlides;
+  const holdingSlideRef = useRef<number | null>(holdingSlideIdx);
+  holdingSlideRef.current = holdingSlideIdx;
 
-  const autoAdvanceTimerRef = useRef<number | null>(null);
-  const counterTimerRef = useRef<number | null>(null);
-  const counterVisibleRef = useRef<boolean>(true);
-  const lastCounterExtendRef = useRef<number>(0);
-  const progressRafRef = useRef<number>(0);
+  const isHoldingActive = holdingSlideIdx === activeIndex;
+  const isPausedByUserActive = Boolean(pausedByUserSlides[activeIndex]);
+  const isPausedAnyActive = isHoldingActive || isPausedByUserActive;
 
-  const isScrubEnabled = useMemo(() => {
-    if (typeof window === 'undefined') return true;
-    return new URLSearchParams(window.location.search).get('scrub') !== '0';
-  }, []);
-  const isScrubActiveOnHero1 = isScrubEnabled;
+  useEffect(() => {
+    onPausedChange?.(isPausedAnyActive);
+  }, [isPausedAnyActive, onPausedChange]);
 
-  const allowVideo = !saveData && !reducedMotion;
-
-  const clearAutoAdvanceTimer = useCallback(() => {
-    if (autoAdvanceTimerRef.current !== null) {
-      window.clearTimeout(autoAdvanceTimerRef.current);
-      autoAdvanceTimerRef.current = null;
+  const clearAdvanceTimer = useCallback(() => {
+    if (advanceTimerRef.current !== null) {
+      window.clearTimeout(advanceTimerRef.current);
+      advanceTimerRef.current = null;
     }
   }, []);
 
-  const stopProgressLoop = useCallback(() => {
-    if (progressRafRef.current !== 0) {
-      window.cancelAnimationFrame(progressRafRef.current);
-      progressRafRef.current = 0;
+  const clearHoldTimer = useCallback(() => {
+    if (holdTimerRef.current !== null) {
+      window.clearTimeout(holdTimerRef.current);
+      holdTimerRef.current = null;
     }
   }, []);
 
-  const revealCounterBriefly = useCallback((durationMs = 1100, force = false) => {
-    const now = performance.now();
-    if (!counterVisibleRef.current) {
-      counterVisibleRef.current = true;
-      setShowCounter(true);
-    } else if (!force && now - lastCounterExtendRef.current < 180) {
-      return;
+  // Cleanup all timers on unmount
+  useEffect(() => {
+    return () => {
+      clearAdvanceTimer();
+      clearHoldTimer();
+    };
+  }, [clearAdvanceTimer, clearHoldTimer]);
+
+  const attemptPlayVideo = useCallback((video: HTMLVideoElement, slideIdx: number) => {
+    video.muted = true;
+    video.defaultMuted = true;
+    const playPromise = video.play();
+    if (playPromise && typeof playPromise.catch === 'function') {
+      playPromise.catch((err: unknown) => {
+        const errName =
+          err && typeof err === 'object' && 'name' in err
+            ? String((err as { name: string }).name)
+            : '';
+        // Only mark blocked on real autoplay policy blocks; ignore AbortError on rapid switches
+        if (errName === 'NotAllowedError' && activeIndexRef.current === slideIdx) {
+          setBlockedSlides((prev) => ({ ...prev, [slideIdx]: true }));
+        }
+      });
     }
-    lastCounterExtendRef.current = now;
-    if (counterTimerRef.current !== null) {
-      window.clearTimeout(counterTimerRef.current);
-    }
-    counterTimerRef.current = window.setTimeout(() => {
-      counterVisibleRef.current = false;
-      setShowCounter(false);
-      counterTimerRef.current = null;
-    }, durationMs);
   }, []);
 
-  const writeBarScale = useCallback((idx: number, scaleY: number) => {
-    const bar = barFillRefs.current[idx];
-    if (!bar) return;
-    const clamped = Math.max(0, Math.min(1, scaleY));
-    bar.style.transform = `scaleY(${clamped})`;
-  }, []);
+  const selectChapter = useCallback(
+    (index: number, options?: { unlockSaveData?: boolean; triggerEnterAnim?: boolean }) => {
+      const clamped = clampSlideIndex(index, MOBILE_HERO_SLIDES.length);
+      clearAdvanceTimer();
+      clearHoldTimer();
+      gestureRef.current.active = false;
+      setHoldingSlideIdx(null);
 
-  const startProgressLoop = useCallback(
-    (idx: number) => {
-      stopProgressLoop();
-
-      const step = () => {
-        progressRafRef.current = 0;
-        const activeIdx = activeIndexRef.current;
-        if (
-          activeIdx !== idx ||
-          !isHeroInViewRef.current ||
-          isTabHiddenRef.current ||
-          reducedMotionRef.current ||
-          saveDataRef.current ||
-          endedSlidesRef.current[idx] ||
-          failedVideosRef.current[idx] ||
-          autoplayBlockedRef.current[idx]
-        ) {
-          return;
-        }
-
-        const video = videoRefs.current[idx];
-        if (!video) return;
-
-        if (video.ended) {
-          writeBarScale(idx, 1);
-          return;
-        }
-
-        if (video.paused) {
-          return;
-        }
-
-        const duration = resolveVideoDurationSec(video.duration, idx);
-        const progress = computeVideoProgress(video.currentTime, duration);
-        writeBarScale(idx, progress);
-
-        progressRafRef.current = window.requestAnimationFrame(step);
-      };
-
-      progressRafRef.current = window.requestAnimationFrame(step);
-    },
-    [stopProgressLoop, writeBarScale]
-  );
-
-  const markUserInteracted = useCallback(() => {
-    clearAutoAdvanceTimer();
-    if (!hasUserInteractedRef.current) {
-      hasUserInteractedRef.current = true;
-      setHasUserInteracted(true);
-    }
-  }, [clearAutoAdvanceTimer]);
-
-  const markVideoReady = useCallback((idx: number) => {
-    setReadyVideos((prev) => (prev[idx] ? prev : { ...prev, [idx]: true }));
-  }, []);
-
-  const markVideoFailed = useCallback(
-    (idx: number) => {
-      if (activeIndexRef.current === idx) {
-        stopProgressLoop();
-      }
-      setFailedVideos((prev) => (prev[idx] ? prev : { ...prev, [idx]: true }));
-      setReadyVideos((prev) => (prev[idx] ? { ...prev, [idx]: false } : prev));
-      writeBarScale(idx, idx === activeIndexRef.current ? 1 : 0);
-    },
-    [stopProgressLoop, writeBarScale]
-  );
-
-  const markSlideEnded = useCallback((idx: number, ended: boolean) => {
-    if (Boolean(endedSlidesRef.current[idx]) === ended) return;
-    endedSlidesRef.current = { ...endedSlidesRef.current, [idx]: ended };
-    setEndedSlides((prev) => (Boolean(prev[idx]) === ended ? prev : { ...prev, [idx]: ended }));
-  }, []);
-
-  const resetSlidePlayback = useCallback(
-    (idx: number) => {
-      const video = videoRefs.current[idx];
-      if (video) {
-        if (!video.paused) {
-          video.pause();
-        }
-        try {
-          if (video.readyState >= 1 || video.currentTime > 0) {
-            video.currentTime = 0;
-          }
-        } catch {
-          // Ignore seek errors while metadata is still detached/loading
-        }
-      }
-      markSlideEnded(idx, false);
-      writeBarScale(idx, 0);
-    },
-    [markSlideEnded, writeBarScale]
-  );
-
-  const commitActiveIndex = useCallback(
-    (nextIndex: number) => {
-      const clamped = clampSlideIndex(nextIndex, MOBILE_HERO_SLIDES.length);
-      if (activeIndexRef.current !== clamped) {
-        clearAutoAdvanceTimer();
-        stopProgressLoop();
+      const wasSameSlide = clamped === activeIndexRef.current;
+      if (!wasSameSlide) {
         activeIndexRef.current = clamped;
         setActiveIndex(clamped);
-        revealCounterBriefly(1150, true);
         onActiveChapterChange?.(clamped);
+        if (options?.triggerEnterAnim !== false) {
+          setEnterEpoch((prev) => prev + 1);
+        }
+      }
+
+      if (options?.unlockSaveData !== false) {
+        setSaveDataUnlockedSlides((prev) => (prev[clamped] ? prev : { ...prev, [clamped]: true }));
+      }
+      setPlayingSlides((prev) => ({ ...prev, [clamped]: false }));
+      setEndedSlides((prev) => ({ ...prev, [clamped]: false }));
+      setBlockedSlides((prev) => ({ ...prev, [clamped]: false }));
+      setFailedSlides((prev) => ({ ...prev, [clamped]: false }));
+      setPausedByUserSlides((prev) => ({ ...prev, [clamped]: false }));
+
+      if (wasSameSlide && activeVideoRef.current) {
+        const video = activeVideoRef.current;
+        try {
+          video.currentTime = 0;
+        } catch {
+          // Ignore seek error before metadata loads
+        }
+        attemptPlayVideo(video, clamped);
+      } else if (wasSameSlide) {
+        setPlayEpochs((prev) => ({ ...prev, [clamped]: (prev[clamped] ?? 0) + 1 }));
       }
     },
-    [clearAutoAdvanceTimer, onActiveChapterChange, revealCounterBriefly, stopProgressLoop]
+    [attemptPlayVideo, clearAdvanceTimer, clearHoldTimer, onActiveChapterChange]
   );
-
-  const scrollTrackToSlide = useCallback(
-    (index: number, options?: { instant?: boolean }) => {
-      const clamped = clampSlideIndex(index, MOBILE_HERO_SLIDES.length);
-      commitActiveIndex(clamped);
-
-      const track = trackRef.current;
-      if (!track) return;
-      const slideWidth = track.clientWidth;
-      if (slideWidth <= 0) return;
-
-      const behavior: ScrollBehavior =
-        options?.instant || reducedMotionRef.current ? 'auto' : 'smooth';
-      track.scrollTo({
-        left: clamped * slideWidth,
-        behavior,
-      });
-    },
-    [commitActiveIndex]
-  );
-
-  const restartSlide = useCallback(
-    (idx: number) => {
-      clearAutoAdvanceTimer();
-      stopProgressLoop();
-
-      const video = videoRefs.current[idx];
-      if (!video || !allowVideo || failedVideosRef.current[idx]) return;
-
-      markSlideEnded(idx, false);
-      setAutoplayBlocked((prev) => (prev[idx] ? { ...prev, [idx]: false } : prev));
-      autoplayBlockedRef.current = { ...autoplayBlockedRef.current, [idx]: false };
-      writeBarScale(idx, 0);
-
-      try {
-        video.currentTime = 0;
-      } catch {
-        // Ignore seek failure before media is seekable
-      }
-
-      video.muted = true;
-      video.defaultMuted = true;
-      const playPromise = video.play();
-      if (playPromise && typeof playPromise.then === 'function') {
-        playPromise
-          .then(() => {
-            if (activeIndexRef.current === idx && !endedSlidesRef.current[idx]) {
-              startProgressLoop(idx);
-            }
-          })
-          .catch(() => {
-            autoplayBlockedRef.current = { ...autoplayBlockedRef.current, [idx]: true };
-            setAutoplayBlocked((prev) => (prev[idx] ? prev : { ...prev, [idx]: true }));
-            writeBarScale(idx, 1);
-          });
-      }
-    },
-    [allowVideo, clearAutoAdvanceTimer, markSlideEnded, startProgressLoop, stopProgressLoop, writeBarScale]
-  );
-
-  const handleNavSelectSlide = useCallback(
-    (idx: number) => {
-      markUserInteracted();
-      if (idx === activeIndexRef.current && endedSlidesRef.current[idx]) {
-        restartSlide(idx);
-        return;
-      }
-      scrollTrackToSlide(idx);
-    },
-    [markUserInteracted, restartSlide, scrollTrackToSlide]
-  );
-
-  const handleVideoEnded = useCallback(
-    (idx: number) => {
-      if (activeIndexRef.current === idx) {
-        stopProgressLoop();
-      }
-      writeBarScale(idx, 1);
-      markSlideEnded(idx, true);
-
-      if (
-        idx === activeIndexRef.current &&
-        shouldTriggerOneShotAutoAdvance({
-          hasUserInteracted: hasUserInteractedRef.current,
-          activeIndex: idx,
-          totalSlides: MOBILE_HERO_SLIDES.length,
-          isHeroInView: isHeroInViewRef.current,
-          isTabHidden: isTabHiddenRef.current,
-          prefersReducedMotion: reducedMotionRef.current,
-        })
-      ) {
-        clearAutoAdvanceTimer();
-        autoAdvanceTimerRef.current = window.setTimeout(() => {
-          autoAdvanceTimerRef.current = null;
-          if (
-            activeIndexRef.current === idx &&
-            shouldTriggerOneShotAutoAdvance({
-              hasUserInteracted: hasUserInteractedRef.current,
-              activeIndex: idx,
-              totalSlides: MOBILE_HERO_SLIDES.length,
-              isHeroInView: isHeroInViewRef.current,
-              isTabHidden: isTabHiddenRef.current,
-              prefersReducedMotion: reducedMotionRef.current,
-            })
-          ) {
-            scrollTrackToSlide(idx + 1);
-          }
-        }, MOBILE_END_HOLD_MS);
-      }
-    },
-    [clearAutoAdvanceTimer, markSlideEnded, scrollTrackToSlide, stopProgressLoop, writeBarScale]
-  );
-
-  const applyParallaxFrame = useCallback(() => {
-    const track = trackRef.current;
-    if (!track) return;
-    const slideWidth = track.clientWidth;
-    if (slideWidth <= 0) return;
-
-    const scrollLeft = track.scrollLeft;
-    const disableMotion = reducedMotionRef.current;
-
-    for (let i = 0; i < MOBILE_HERO_SLIDES.length; i++) {
-      const mediaEl = mediaParallaxRefs.current[i];
-      const copyEl = copyParallaxRefs.current[i];
-
-      // Strictly keep all title/subtext/CTA copy static (zero parallax, fade, or displacement)
-      if (copyEl) {
-        copyEl.style.transform = '';
-        copyEl.style.opacity = '';
-      }
-
-      if (disableMotion) {
-        if (mediaEl) mediaEl.style.transform = '';
-        continue;
-      }
-
-      const distance = (i * slideWidth - scrollLeft) / slideWidth;
-      const p = computeSwipeParallax(distance);
-      const isAtRest = Math.abs(p.distance) <= 0.001;
-
-      if (mediaEl) {
-        mediaEl.style.transform = isAtRest
-          ? 'translate3d(0, 0, 0) scale(1)'
-          : `translate3d(${p.mediaTranslatePct.toFixed(3)}%, 0, 0) scale(${p.mediaScale.toFixed(4)})`;
-      }
-    }
-  }, []);
 
   useImperativeHandle(
     ref,
     () => ({
-      selectSlide: (index: number, options?: { instant?: boolean }) => {
-        markUserInteracted();
-        scrollTrackToSlide(index, options);
+      selectSlide: (index: number) => {
+        selectChapter(index, { unlockSaveData: true, triggerEnterAnim: true });
       },
     }),
-    [markUserInteracted, scrollTrackToSlide]
+    [selectChapter]
   );
 
-  // Sync initial active chapter index with parent
+  // Sync initial chapter index with parent
   useEffect(() => {
     onActiveChapterChange?.(activeIndexRef.current);
   }, [onActiveChapterChange]);
 
-  // Clear timers and rAF loops on unmount
-  useEffect(() => {
-    return () => {
-      clearAutoAdvanceTimer();
-      stopProgressLoop();
-    };
-  }, [clearAutoAdvanceTimer, stopProgressLoop]);
-
-  // Pause video whenever the browser tab is backgrounded and resume on return
+  // Track tab visibility
   useEffect(() => {
     const onVisibilityChange = () => {
-      setIsTabHidden(document.hidden);
-      if (document.hidden) {
-        clearAutoAdvanceTimer();
+      const hidden = document.hidden;
+      setIsTabHidden(hidden);
+      if (hidden) {
+        clearAdvanceTimer();
+        clearHoldTimer();
+        setHoldingSlideIdx(null);
       }
     };
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => document.removeEventListener('visibilitychange', onVisibilityChange);
-  }, [clearAutoAdvanceTimer]);
+  }, [clearAdvanceTimer, clearHoldTimer]);
 
-  // Any vertical page scroll past 40px counts as manual interaction and permanently stops auto-advance
-  useEffect(() => {
-    const onWindowScroll = () => {
-      if (window.scrollY > 40) {
-        markUserInteracted();
-      }
-    };
-    window.addEventListener('scroll', onWindowScroll, { passive: true });
-    return () => window.removeEventListener('scroll', onWindowScroll);
-  }, [markUserInteracted]);
-
-  // Respect Network Information API Data Saver (`navigator.connection.saveData`) dynamically
+  // Track Data Saver dynamically
   useEffect(() => {
     const conn = (
       navigator as Navigator & {
@@ -490,7 +268,7 @@ export const MobileHeroShowcase = forwardRef<
     return () => conn.removeEventListener?.('change', onConnectionChange);
   }, []);
 
-  // Pause active video immediately when user scrolls down to Quem somos, resume on return to #inicio
+  // Pause active video immediately when scrolling out of #inicio; resume only if not user-paused or ended
   useEffect(() => {
     const section = sectionRef.current;
     if (!section || typeof IntersectionObserver === 'undefined') return;
@@ -500,267 +278,269 @@ export const MobileHeroShowcase = forwardRef<
         const inView = Boolean(entry?.isIntersecting);
         setIsHeroInView(inView);
         if (!inView) {
-          clearAutoAdvanceTimer();
+          clearAdvanceTimer();
+          clearHoldTimer();
+          setHoldingSlideIdx(null);
+          const vid = activeVideoRef.current;
+          if (vid && !vid.paused) {
+            vid.pause();
+          }
         }
       },
-      { threshold: 0.25 }
+      { threshold: 0.2 }
     );
     observer.observe(section);
     return () => observer.disconnect();
-  }, [clearAutoAdvanceTimer]);
+  }, [clearAdvanceTimer, clearHoldTimer]);
 
-  // Sync activeIndex via IntersectionObserver (threshold: 0.6) on the horizontal snap rail
+  // Passive scroll + single rAF vertical background parallax (translate3d 0->40px, scale 1.03->1.08 on media ONLY)
   useEffect(() => {
-    const track = trackRef.current;
-    if (!track || typeof IntersectionObserver === 'undefined') return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (!entry.isIntersecting || entry.intersectionRatio < 0.6) continue;
-          const idxAttr = (entry.target as HTMLElement).dataset.slideIndex;
-          if (idxAttr === undefined) continue;
-          const parsed = Number.parseInt(idxAttr, 10);
-          if (Number.isFinite(parsed)) {
-            commitActiveIndex(parsed);
-          }
-        }
-      },
-      { root: track, threshold: 0.6 }
-    );
-
-    slideRefs.current.forEach((slideEl) => {
-      if (slideEl) observer.observe(slideEl);
-    });
-
-    return () => observer.disconnect();
-  }, [commitActiveIndex]);
-
-  // Invisible off-screen reset: when a non-active slide fully leaves the horizontal track viewport,
-  // reset currentTime = 0, progress bar = 0, and ended state so re-entry always plays fresh without
-  // any visible backward jump mid-swipe.
-  useEffect(() => {
-    const track = trackRef.current;
-    if (!track || typeof IntersectionObserver === 'undefined') return;
-
-    const observer = new IntersectionObserver(
-      (entries) => {
-        for (const entry of entries) {
-          if (entry.isIntersecting) continue;
-          const idxAttr = (entry.target as HTMLElement).dataset.slideIndex;
-          if (idxAttr === undefined) continue;
-          const parsed = Number.parseInt(idxAttr, 10);
-          if (!Number.isFinite(parsed) || parsed === activeIndexRef.current) continue;
-          resetSlidePlayback(parsed);
-        }
-      },
-      { root: track, threshold: 0 }
-    );
-
-    slideRefs.current.forEach((slideEl) => {
-      if (slideEl) observer.observe(slideEl);
-    });
-
-    return () => observer.disconnect();
-  }, [isScrubActiveOnHero1, resetSlidePlayback]);
-
-  // Single passive rAF scroll listener drives both activeIndex sync and 2.5D GPU swipe parallax
-  useEffect(() => {
-    const track = trackRef.current;
-    if (!track) return;
-
     let rafId = 0;
+
+    const updateParallax = () => {
+      rafId = 0;
+      const disableMotion = reducedMotionRef.current;
+      const vh = window.innerHeight || 844;
+      const progress = Math.max(0, Math.min(1, window.scrollY / vh));
+      const yPx = progress * 40;
+      const scale = 1.03 + progress * 0.05;
+
+      for (let i = 0; i < MOBILE_HERO_SLIDES.length; i++) {
+        const el = scrollParallaxRefs.current[i];
+        if (!el) continue;
+        el.style.transform = disableMotion
+          ? ''
+          : `translate3d(0, ${yPx.toFixed(2)}px, 0) scale(${scale.toFixed(4)})`;
+      }
+    };
+
     const onScroll = () => {
-      revealCounterBriefly(1100);
       if (rafId !== 0) return;
-      rafId = window.requestAnimationFrame(() => {
-        rafId = 0;
-        const idx = computeSlideIndexFromScroll(
-          track.scrollLeft,
-          track.clientWidth,
-          MOBILE_HERO_SLIDES.length
-        );
-        commitActiveIndex(idx);
-        applyParallaxFrame();
-      });
+      rafId = window.requestAnimationFrame(updateParallax);
     };
 
-    const onResize = () => {
-      applyParallaxFrame();
-    };
-
-    applyParallaxFrame();
-    track.addEventListener('scroll', onScroll, { passive: true });
-    window.addEventListener('resize', onResize, { passive: true });
+    updateParallax();
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onScroll, { passive: true });
     return () => {
-      track.removeEventListener('scroll', onScroll);
-      window.removeEventListener('resize', onResize);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onScroll);
       if (rafId !== 0) window.cancelAnimationFrame(rafId);
     };
-  }, [applyParallaxFrame, commitActiveIndex, revealCounterBriefly]);
+  }, [reducedMotion]);
 
-  // Ensure reduced-motion toggles immediately clear/update inline parallax styles
+  // Single active-video one-shot playback controller
   useEffect(() => {
-    applyParallaxFrame();
-  }, [reducedMotion, applyParallaxFrame]);
+    const video = activeVideoRef.current;
+    if (!video) return;
 
-  // Briefly reveal the animated 01 / 05 counter on initial mount, then clear timers on unmount
-  useEffect(() => {
-    revealCounterBriefly(1400, true);
-    return () => {
-      if (counterTimerRef.current !== null) {
-        window.clearTimeout(counterTimerRef.current);
-        counterTimerRef.current = null;
+    const targetIdx = activeIndex;
+    const isEnded = Boolean(endedSlides[targetIdx]);
+    const isFailed = Boolean(failedSlides[targetIdx]);
+    const isBlocked = Boolean(blockedSlides[targetIdx]);
+    const isPausedByUser = Boolean(pausedByUserSlides[targetIdx]);
+    const isHolding = holdingSlideIdx === targetIdx;
+    const isSaveDataLocked = saveData && !saveDataUnlockedSlides[targetIdx];
+
+    const canPlay =
+      !reducedMotion &&
+      !isSaveDataLocked &&
+      isHeroInView &&
+      !isTabHidden &&
+      !isEnded &&
+      !isFailed &&
+      !isBlocked &&
+      !isPausedByUser &&
+      !isHolding;
+
+    if (!canPlay) {
+      if (!video.paused) {
+        video.pause();
       }
-    };
-  }, [revealCounterBriefly]);
-
-  // Strict single-video one-shot playback controller:
-  // - Active slide plays ONLY when in view, foreground tab, motion ok, saveData off, and not yet ended.
-  // - Scrolling to Quem somos or hiding the tab pauses WITHOUT resetting currentTime so returning resumes smoothly.
-  // - Ended active slide stays frozen sharply on its final frame with subtle .breathing-hold.
-  // - Distant slides (>1 away) detach src and reset readiness & ended state.
-  useEffect(() => {
-    const staleReadyIndices: number[] = [];
-
-    for (let i = 0; i < MOBILE_HERO_SLIDES.length; i++) {
-      // Cena 1 uses ScrubHeroVideo (finger-controlled All-Intra MP4 Blob — no autoplay / auto-advance)
-      if (i === 0 && isScrubActiveOnHero1) {
-        if (activeIndex === 0) {
-          clearAutoAdvanceTimer();
-          stopProgressLoop();
-        }
-        continue;
-      }
-
-      const video = videoRefs.current[i];
-      const loadState = resolveSlideVideoLoadState(i, activeIndex, { allowVideo });
-      const isEnded = Boolean(endedSlidesRef.current[i]);
-      const isFailed = Boolean(failedVideosRef.current[i]);
-      const isBlocked = Boolean(autoplayBlockedRef.current[i]);
-
-      if (!loadState.shouldAttachSrc) {
-        if (video && !video.paused) {
-          video.pause();
-        }
-        markSlideEnded(i, false);
-        writeBarScale(i, 0);
-        staleReadyIndices.push(i);
-        continue;
-      }
-
-      if (!video) continue;
-
-      const shouldPlay =
-        shouldPlaySlideVideo({
-          slideIndex: i,
-          activeIndex,
-          isHeroInView,
-          isTabHidden,
-          prefersReducedMotion: reducedMotion,
-          saveData,
-        }) &&
-        !isFailed &&
-        !isEnded &&
-        !isBlocked;
-
-      if (i === activeIndex) {
-        if (!allowVideo || isFailed || isBlocked) {
-          stopProgressLoop();
-          if (!video.paused) {
-            video.pause();
-          }
-          writeBarScale(i, 1);
-          continue;
-        }
-
-        if (isEnded) {
-          stopProgressLoop();
-          if (!video.paused) {
-            video.pause();
-          }
-          writeBarScale(i, 1);
-          continue;
-        }
-
-        if (shouldPlay) {
-          video.muted = true;
-          video.defaultMuted = true;
-          if (video.readyState >= 2) {
-            markVideoReady(i);
-          }
-          const duration = resolveVideoDurationSec(video.duration, i);
-          writeBarScale(i, computeVideoProgress(video.currentTime, duration));
-
-          const playPromise = video.play();
-          if (playPromise && typeof playPromise.then === 'function') {
-            playPromise
-              .then(() => {
-                if (
-                  activeIndexRef.current === i &&
-                  isHeroInViewRef.current &&
-                  !isTabHiddenRef.current &&
-                  !endedSlidesRef.current[i]
-                ) {
-                  startProgressLoop(i);
-                }
-              })
-              .catch(() => {
-                // Autoplay blocked (e.g. Low Power Mode): clean WebP poster remains with static bar
-                autoplayBlockedRef.current = { ...autoplayBlockedRef.current, [i]: true };
-                setAutoplayBlocked((prev) => (prev[i] ? prev : { ...prev, [i]: true }));
-                stopProgressLoop();
-                writeBarScale(i, 1);
-              });
-          } else {
-            startProgressLoop(i);
-          }
-        } else {
-          // Temporarily paused (scrolled to Quem somos / background tab): keep currentTime intact
-          stopProgressLoop();
-          if (!video.paused) {
-            video.pause();
-          }
-        }
-      } else {
-        // Non-active neighbor: pause immediately; keep final/0 bar cleanly synced
-        if (!video.paused) {
-          video.pause();
-        }
-        if (!isEnded && video.currentTime === 0) {
-          writeBarScale(i, 0);
-        }
-      }
+      return;
     }
 
-    if (staleReadyIndices.length > 0) {
-      setReadyVideos((prev) => {
-        let changed = false;
-        const next = { ...prev };
-        for (const idx of staleReadyIndices) {
-          if (next[idx]) {
-            next[idx] = false;
-            changed = true;
-          }
-        }
-        return changed ? next : prev;
-      });
+    if (video.paused) {
+      attemptPlayVideo(video, targetIdx);
     }
   }, [
     activeIndex,
-    allowVideo,
-    clearAutoAdvanceTimer,
-    isScrubActiveOnHero1,
+    attemptPlayVideo,
+    blockedSlides,
+    endedSlides,
+    failedSlides,
+    holdingSlideIdx,
     isHeroInView,
     isTabHidden,
+    pausedByUserSlides,
     reducedMotion,
     saveData,
-    markSlideEnded,
-    markVideoReady,
-    startProgressLoop,
-    stopProgressLoop,
-    writeBarScale,
+    saveDataUnlockedSlides,
   ]);
+
+  // Gesture helpers: physical Hold (>180ms pause -> release resume) + Tap (pause <-> resume / replay ended)
+  const finishGesture = useCallback(
+    (pointerId: number, cancelled: boolean) => {
+      const g = gestureRef.current;
+      if (!g.active || g.pointerId !== pointerId) return;
+
+      clearHoldTimer();
+      g.active = false;
+
+      if (cancelled || g.isCancelledByScroll) {
+        if (g.didHoldPause) {
+          setHoldingSlideIdx(null);
+          const vid = activeVideoRef.current;
+          if (
+            vid &&
+            activeIndexRef.current === g.slideIdx &&
+            isHeroInViewRef.current &&
+            !isTabHiddenRef.current &&
+            !pausedByUserRef.current[g.slideIdx] &&
+            !endedSlidesRef.current[g.slideIdx]
+          ) {
+            attemptPlayVideo(vid, g.slideIdx);
+          }
+        }
+        return;
+      }
+
+      const idx = g.slideIdx;
+      const elapsed = performance.now() - g.downAt;
+      const vid = activeVideoRef.current;
+
+      // Hold > 180ms: releasing resumes playback to completion
+      if (g.didHoldPause || elapsed > HOLD_PAUSE_DELAY_MS) {
+        setHoldingSlideIdx(null);
+        setPausedByUserSlides((prev) => ({ ...prev, [idx]: false }));
+        if (vid && activeIndexRef.current === idx && !endedSlidesRef.current[idx]) {
+          attemptPlayVideo(vid, idx);
+        }
+        return;
+      }
+
+      // Quick tap (<= 180ms without drag)
+      if (blockedSlidesRef.current[idx] || (saveDataRef.current && !saveDataUnlockedRef.current[idx])) {
+        setSaveDataUnlockedSlides((prev) => ({ ...prev, [idx]: true }));
+        setBlockedSlides((prev) => ({ ...prev, [idx]: false }));
+        setPausedByUserSlides((prev) => ({ ...prev, [idx]: false }));
+        setEndedSlides((prev) => ({ ...prev, [idx]: false }));
+        if (vid) {
+          attemptPlayVideo(vid, idx);
+        }
+        return;
+      }
+
+      if (endedSlidesRef.current[idx]) {
+        // Scene already finished (e.g. 05 Casas): restart cleanly from 0s and play again
+        clearAdvanceTimer();
+        setEndedSlides((prev) => ({ ...prev, [idx]: false }));
+        setPausedByUserSlides((prev) => ({ ...prev, [idx]: false }));
+        setPlayingSlides((prev) => ({ ...prev, [idx]: false }));
+        if (vid) {
+          try {
+            vid.currentTime = 0;
+          } catch {
+            // Ignore seek failure
+          }
+          attemptPlayVideo(vid, idx);
+        }
+        return;
+      }
+
+      if (!vid) return;
+
+      if (!vid.paused && !vid.ended) {
+        clearAdvanceTimer();
+        vid.pause();
+        setPausedByUserSlides((prev) => ({ ...prev, [idx]: true }));
+      } else {
+        setPausedByUserSlides((prev) => ({ ...prev, [idx]: false }));
+        attemptPlayVideo(vid, idx);
+      }
+    },
+    [attemptPlayVideo, clearAdvanceTimer, clearHoldTimer]
+  );
+
+  // Window fallback listeners while a gesture is active so releases outside stage never stick hold recoil
+  useEffect(() => {
+    const onWindowPointerMove = (e: PointerEvent) => {
+      const g = gestureRef.current;
+      if (!g.active || g.pointerId !== e.pointerId || g.isCancelledByScroll) return;
+
+      const dx = Math.abs(e.clientX - g.startX);
+      const dy = Math.abs(e.clientY - g.startY);
+      if (dy > SCROLL_CANCEL_DY_PX || dx > SCROLL_CANCEL_DX_PX) {
+        g.isCancelledByScroll = true;
+        clearHoldTimer();
+        if (g.didHoldPause) {
+          g.didHoldPause = false;
+          setHoldingSlideIdx(null);
+          const vid = activeVideoRef.current;
+          if (
+            vid &&
+            activeIndexRef.current === g.slideIdx &&
+            isHeroInViewRef.current &&
+            !isTabHiddenRef.current &&
+            !pausedByUserRef.current[g.slideIdx] &&
+            !endedSlidesRef.current[g.slideIdx]
+          ) {
+            attemptPlayVideo(vid, g.slideIdx);
+          }
+        }
+      }
+    };
+
+    const onWindowPointerUp = (e: PointerEvent) => {
+      finishGesture(e.pointerId, false);
+    };
+
+    const onWindowPointerCancel = (e: PointerEvent) => {
+      finishGesture(e.pointerId, true);
+    };
+
+    window.addEventListener('pointermove', onWindowPointerMove, { passive: true });
+    window.addEventListener('pointerup', onWindowPointerUp, { passive: true });
+    window.addEventListener('pointercancel', onWindowPointerCancel, { passive: true });
+    return () => {
+      window.removeEventListener('pointermove', onWindowPointerMove);
+      window.removeEventListener('pointerup', onWindowPointerUp);
+      window.removeEventListener('pointercancel', onWindowPointerCancel);
+    };
+  }, [attemptPlayVideo, clearHoldTimer, finishGesture]);
+
+  const handleStagePointerDown = (e: React.PointerEvent<HTMLElement>) => {
+    if (e.button !== 0 && e.pointerType === 'mouse') return;
+    const targetEl = e.target as HTMLElement | null;
+    if (targetEl?.closest('a, button, [data-no-stage-tap]')) return;
+
+    clearHoldTimer();
+    const slideIdx = activeIndexRef.current;
+    gestureRef.current = {
+      active: true,
+      pointerId: e.pointerId,
+      slideIdx,
+      startX: e.clientX,
+      startY: e.clientY,
+      downAt: performance.now(),
+      isCancelledByScroll: false,
+      didHoldPause: false,
+    };
+
+    holdTimerRef.current = window.setTimeout(() => {
+      holdTimerRef.current = null;
+      const g = gestureRef.current;
+      if (!g.active || g.isCancelledByScroll || activeIndexRef.current !== g.slideIdx) return;
+
+      const vid = activeVideoRef.current;
+      if (vid && !vid.paused && !vid.ended) {
+        clearAdvanceTimer();
+        vid.pause();
+        g.didHoldPause = true;
+        setHoldingSlideIdx(g.slideIdx);
+      }
+    }, HOLD_PAUSE_DELAY_MS);
+  };
 
   const activeSlide = MOBILE_HERO_SLIDES[activeIndex] ?? MOBILE_HERO_SLIDES[0];
 
@@ -774,288 +554,253 @@ export const MobileHeroShowcase = forwardRef<
       data-active-index={activeIndex}
       data-hero-in-view={isHeroInView ? 'true' : 'false'}
       data-save-data={saveData ? 'true' : 'false'}
-      data-has-interacted={hasUserInteracted ? 'true' : 'false'}
+      data-video-paused={isPausedAnyActive ? 'true' : 'false'}
+      data-holding-pause={isHoldingActive ? 'true' : 'false'}
       data-video-ended={endedSlides[activeIndex] ? 'true' : 'false'}
-      data-scrub-hero-mode={isScrubActiveOnHero1 ? 'on' : 'off'}
-      className="relative z-10 w-full h-[100svh] bg-[#0D0E10] overflow-x-clip select-none"
+      style={{ touchAction: 'pan-y' }}
+      onPointerDown={handleStagePointerDown}
+      className="relative z-10 w-full h-[100svh] bg-[#0D0E10] overflow-x-clip"
     >
-      {/* Vertical Progress Rail hidden below 1024px (mobile/tablet) */}
-      <nav
-        aria-label="Navegação por capítulos"
-        data-testid="mobile-progress-rail"
-        data-scroll-counter={showCounter && isHeroInView ? 'visible' : 'hidden'}
-        className="hidden lg:flex absolute right-3 sm:right-5 top-1/2 -translate-y-1/2 z-30 flex-col items-end h-[38vh] min-h-[200px] max-h-[360px] gap-1.5"
-      >
-        {MOBILE_HERO_SLIDES.map((slide, idx) => {
-          const isActive = idx === activeIndex;
-          const isPast = idx < activeIndex;
-          const isEnded = Boolean(endedSlides[idx]);
-          const isScrubBar = idx === 0 && isScrubActiveOnHero1;
-          const isStaticBar =
-            !allowVideo || Boolean(failedVideos[idx]) || Boolean(autoplayBlocked[idx]);
-          const initialScale = isActive
-            ? isScrubBar
-              ? 0
-              : isStaticBar || isEnded
-                ? 1
-                : 0
-            : 0;
-          const counterVisible = isActive && showCounter && isHeroInView;
-          const totalFormatted = String(MOBILE_HERO_SLIDES.length).padStart(2, '0');
-
-          return (
-            <div
-              key={`rail-item-${slide.id}`}
-              className="relative flex-1 flex items-center justify-end"
-            >
-              <button
-                type="button"
-                aria-label={
-                  isActive && isEnded
-                    ? `Rever capítulo ${slide.index}: ${slide.shortLabel}`
-                    : `Ir para capítulo ${slide.index}: ${slide.shortLabel}`
-                }
-                aria-current={isActive ? 'step' : undefined}
-                data-testid={`mobile-story-bar-${slide.id}`}
-                onClick={() => handleNavSelectSlide(idx)}
-                className="group relative h-full min-w-[44px] pl-6 pr-3 -mr-3 flex items-center justify-end cursor-pointer focus-ivory"
-              >
-                {/* Animated numeric indicator (01 / 05) emerging beside the active vertical segment */}
-                <span
-                  aria-hidden="true"
-                  data-testid={isActive ? 'mobile-progress-counter' : undefined}
-                  data-visible={counterVisible ? 'true' : 'false'}
-                  className={`pointer-events-none absolute right-5 sm:right-6 top-1/2 -translate-y-1/2 font-display text-[11px] sm:text-[11.5px] font-semibold tracking-[0.06em] whitespace-nowrap select-none tabular-nums drop-shadow-[0_1px_6px_rgba(13,14,16,0.9)] transition-[opacity,transform] duration-250 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform ${
-                    counterVisible
-                      ? 'opacity-100 translate-x-0 scale-100'
-                      : 'opacity-0 translate-x-2.5 scale-95'
-                  }`}
-                >
-                  <span className="text-ivory">{slide.index}</span>
-                  <span className="text-stone/70"> / {totalFormatted}</span>
-                </span>
-
-                <span
-                  className={`relative block h-full rounded-full overflow-hidden transition-colors duration-300 ${
-                    isActive
-                      ? 'w-[2px] bg-ivory/25'
-                      : isPast
-                        ? 'w-[1px] bg-ivory/45'
-                        : 'w-[1px] bg-ivory/20'
-                  }`}
-                >
-                  <span
-                    ref={(el) => {
-                      barFillRefs.current[idx] = el;
-                    }}
-                    aria-hidden="true"
-                    data-testid={`mobile-story-fill-${slide.id}`}
-                    style={{
-                      transform: `scaleY(${initialScale})`,
-                      transformOrigin: 'top center',
-                    }}
-                    className={`block w-full h-full bg-ivory will-change-transform ${
-                      isActive ? 'opacity-100' : 'opacity-0'
-                    }`}
-                  />
-                </span>
-              </button>
-            </div>
-          );
-        })}
-      </nav>
-
-      {/* Temporary diagnostic badge on Cena 1 (top-left below TopBar) */}
-      {isScrubActiveOnHero1 && activeIndex === 0 ? (
-        <div
-          data-testid="scrub-diag-badge"
-          aria-hidden="true"
-          className="absolute lg:hidden top-[calc(env(safe-area-inset-top)+74px)] left-3 text-[10px] leading-[1.35] font-mono bg-black/80 text-white px-2 py-1 pointer-events-none z-50 rounded-sm tabular-nums"
-        >
-          <div ref={diagLine1Ref}>src:http rs:0 err:ok sd:0 rm:0</div>
-          <div ref={diagLine2Ref}>t:0.00/4.00 seek:0</div>
-          <div ref={diagLine3Ref}>primed:0 axis:- dx:0px cancels:0</div>
-        </div>
-      ) : null}
-
-      {/* Native 60/120Hz Horizontal Snap Track — zero preventDefault, vertical scroll passes straight through */}
+      {/* Single Stacked Crossfade Stage (zero overflow-x-auto, zero snap-x) */}
       <div
-        ref={trackRef}
-        data-testid="mobile-hero-track"
-        onTouchStart={markUserInteracted}
-        onPointerDown={markUserInteracted}
-        onWheel={(e) => {
-          if (Math.abs(e.deltaX) > Math.abs(e.deltaY) && Math.abs(e.deltaX) > 0) {
-            markUserInteracted();
-          }
-        }}
-        className="flex w-full h-full overflow-x-auto overflow-y-hidden snap-x snap-mandatory overscroll-x-contain [scrollbar-width:none] [&::-webkit-scrollbar]:hidden touch-pan-x touch-pan-y"
+        data-testid="mobile-hero-stage"
+        className="relative w-full h-full overflow-hidden bg-[#0D0E10]"
       >
         {MOBILE_HERO_SLIDES.map((slide, idx) => {
           const chapter = MEDIA_CHAPTERS[slide.chapterIndex] ?? MEDIA_CHAPTERS[0];
           const ctaUrl = resolveChapterCtaUrl(chapter, vipUrl);
           const posterUrl = resolveMediaAssetUrl(slide.imagePath);
           const videoUrl = chapter.mobileVideoUrl;
-          const isScrubSlide = idx === 0 && isScrubActiveOnHero1;
-          const loadState = resolveSlideVideoLoadState(idx, activeIndex, {
-            allowVideo: !isScrubSlide && allowVideo && Boolean(videoUrl),
-          });
-          const isVideoReady = Boolean(readyVideos[idx]);
-          const isVideoFailed = Boolean(failedVideos[idx]);
-          const isBlocked = Boolean(autoplayBlocked[idx]);
-          const isEnded = Boolean(endedSlides[idx]);
+
           const isActive = idx === activeIndex;
-          const isVideoVisible =
-            !isScrubSlide && loadState.shouldAttachSrc && isVideoReady && !isVideoFailed && allowVideo;
+          const isPlaying = Boolean(playingSlides[idx]);
+          const isEnded = Boolean(endedSlides[idx]);
+          const isFailed = Boolean(failedSlides[idx]);
+          const isBlocked = Boolean(blockedSlides[idx]);
+          const isPausedByUser = Boolean(pausedByUserSlides[idx]);
+          const isHolding = holdingSlideIdx === idx;
+          const isSaveDataLocked = saveData && !saveDataUnlockedSlides[idx];
+
+          const canPlaySlide =
+            isActive &&
+            !reducedMotion &&
+            !isSaveDataLocked &&
+            isHeroInView &&
+            !isTabHidden &&
+            !isEnded &&
+            !isFailed &&
+            !isBlocked &&
+            !isPausedByUser &&
+            !isHolding;
+
+          const shouldMountVideo =
+            isActive &&
+            !reducedMotion &&
+            !isSaveDataLocked &&
+            Boolean(videoUrl) &&
+            !isFailed &&
+            !isBlocked;
+
+          const isVideoVisible = shouldMountVideo && isPlaying && !isEnded;
+          const showPosterUnlockPulse =
+            isActive && !reducedMotion && (isBlocked || isSaveDataLocked);
           const isBreathing =
-            !isScrubSlide &&
             isActive &&
             isEnded &&
-            isVideoVisible &&
+            !isPausedByUser &&
+            !isHolding &&
             isHeroInView &&
             !isTabHidden &&
             !reducedMotion;
-          const canShowReplay =
-            !isScrubSlide &&
-            isActive &&
-            isEnded &&
-            isVideoVisible &&
-            allowVideo &&
-            !isVideoFailed &&
-            !isBlocked;
-          const isFinalCtaHighlighted = idx === MOBILE_HERO_SLIDES.length - 1 && isEnded;
           const isImageFailed = Boolean(failedImages[slide.id]);
-          const nextSlide = MOBILE_HERO_SLIDES[idx + 1] ?? null;
+
+          // Tactile physical recoil ONLY on media layer (copy remains 100% static)
+          const mediaTouchStyle = isHolding
+            ? { transform: 'scale(0.985)', filter: 'brightness(0.93)' }
+            : isPausedByUser
+              ? { transform: 'scale(0.988)' }
+              : { transform: 'scale(1)', filter: 'brightness(1)' };
 
           return (
             <article
               key={slide.id}
               id={`mobile-slide-${slide.id}`}
-              ref={(el) => {
-                slideRefs.current[idx] = el;
-              }}
               data-slide-index={idx}
               data-testid={`mobile-slide-${slide.id}`}
               aria-label={`${slide.index} ${chapter.title}`}
-              className="w-full h-full shrink-0 snap-center snap-always relative overflow-hidden bg-[#0D0E10]"
+              aria-hidden={!isActive}
+              className={`absolute inset-0 w-full h-full overflow-hidden bg-[#0D0E10] transition-opacity duration-[450ms] ease-out ${
+                isActive ? 'opacity-100 pointer-events-auto z-10' : 'opacity-0 pointer-events-none z-0'
+              }`}
             >
-              {/* Outer 2.5D GPU Parallax Layer (inline transform only — zero black lateral edges) */}
+              {/* Hero Media Area Only: select-none + no touch callout / context menu on hold */}
               <div
-                ref={(el) => {
-                  mediaParallaxRefs.current[idx] = el;
-                }}
-                data-testid={`mobile-parallax-media-${slide.id}`}
-                className="absolute inset-0 will-change-transform"
+                onContextMenu={(e) => e.preventDefault()}
+                style={{ WebkitTouchCallout: 'none' }}
+                className="absolute inset-0 select-none"
               >
-                {/* Inner Breathing-Hold Layer (CSS keyframes on ended frame — separated from parallax) */}
+                {/* Passive Vertical Scroll Reaction Layer (translate3d 0->40px, scale 1.03->1.08 on media ONLY) */}
                 <div
-                  data-breathing={isBreathing ? 'true' : 'false'}
-                  className={`absolute inset-0 ${isBreathing ? 'breathing-hold' : ''}`}
+                  ref={(el) => {
+                    scrollParallaxRefs.current[idx] = el;
+                  }}
+                  data-testid={`mobile-scroll-media-${slide.id}`}
+                  className="mobile-scroll-parallax absolute inset-0 will-change-transform"
                 >
-                  {/* Vertical Framing Lift Layer (exact MOBILE_PORTRAIT_FRAMING lift from ContinuousShowcase.tsx) */}
+                  {/* Tactile Physical Hold/Pause Recoil Wrapper (160ms GPU scale + brightness, never alters copy) */}
                   <div
-                    data-testid={`mobile-lift-layer-${slide.id}`}
-                    data-lift-pct={slide.liftPct}
-                    style={{ transform: `translate3d(0, ${slide.liftPct}%, 0)` }}
-                    className="absolute inset-0"
+                    data-testid={`mobile-tactile-media-${slide.id}`}
+                    style={mediaTouchStyle}
+                    className="absolute inset-0 transition-[transform,filter] duration-[160ms] ease-out will-change-transform"
                   >
-                    {isScrubSlide ? (
-                      <ScrubHeroVideo
-                        videoSrc={resolveMediaAssetUrl('/videos/01-smartphones-scrub.mp4')}
-                        posterSrc={posterUrl}
-                        alt={slide.imageAlt}
-                        objectPositionClass={slide.objectPositionClass}
-                        reducedMotion={reducedMotion}
-                        saveData={saveData}
-                        onProgressChange={(p) => writeBarScale(0, p)}
-                        onDiagChange={(l1, l2, l3) => {
-                          if (diagLine1Ref.current) diagLine1Ref.current.textContent = l1;
-                          if (diagLine2Ref.current) diagLine2Ref.current.textContent = l2;
-                          if (diagLine3Ref.current) diagLine3Ref.current.textContent = l3;
-                        }}
-                        className="absolute inset-0 w-full h-full"
-                      />
-                    ) : (
-                      <>
-                        {/* Permanent Crisp WebP Poster Layer (instant paint + anti-black-flash & Save-Data fallback) */}
-                        {!isImageFailed ? (
-                          <img
-                            src={posterUrl}
-                            alt={slide.imageAlt}
-                            referrerPolicy="no-referrer"
-                            decoding="async"
-                            loading={idx <= 1 ? 'eager' : 'lazy'}
-                            fetchPriority={idx === 0 ? 'high' : undefined}
-                            draggable={false}
-                            onError={() =>
-                              setFailedImages((prev) =>
-                                prev[slide.id] ? prev : { ...prev, [slide.id]: true }
-                              )
-                            }
-                            className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none`}
-                          />
-                        ) : (
+                    {/* Incoming GPU Scale Entrance (1.04 -> 1.0 over 450ms when switching/advancing) */}
+                    <div
+                      key={isActive ? `enter-${slide.id}-${enterEpoch}` : `rest-${slide.id}`}
+                      className={`absolute inset-0 ${
+                        isActive && enterEpoch > 0 && !reducedMotion ? 'mobile-hero-enter' : ''
+                      }`}
+                    >
+                      {/* Gentle GPU Breathing-Hold once settled on poster */}
+                      <div
+                        data-breathing={isBreathing ? 'true' : 'false'}
+                        className={`absolute inset-0 ${isBreathing ? 'breathing-hold' : ''}`}
+                      >
+                        {/* Vertical Framing Lift Layer matching ContinuousShowcase proportions */}
+                        <div
+                          data-testid={`mobile-lift-layer-${slide.id}`}
+                          data-lift-pct={slide.liftPct}
+                          style={{ transform: `translate3d(0, ${slide.liftPct}%, 0)` }}
+                          className="absolute inset-0"
+                        >
+                          {/* Permanent Crisp WebP Poster Layer */}
+                          {!isImageFailed ? (
+                            <img
+                              src={posterUrl}
+                              alt={slide.imageAlt}
+                              referrerPolicy="no-referrer"
+                              decoding="async"
+                              loading="eager"
+                              fetchPriority={idx === 0 ? 'high' : undefined}
+                              draggable={false}
+                              data-testid={`mobile-poster-${slide.id}`}
+                              onError={() =>
+                                setFailedImages((prev) =>
+                                  prev[slide.id] ? prev : { ...prev, [slide.id]: true }
+                                )
+                              }
+                              className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none`}
+                            />
+                          ) : (
+                            <div
+                              aria-hidden="true"
+                              className="absolute inset-0 bg-[radial-gradient(ellipse_75%_55%_at_50%_42%,#1E2026_0%,#0D0E10_76%)]"
+                            />
+                          )}
+
+                          {/* Discreet radial light pulse if autoplay blocked or Save-Data awaits first tap */}
+                          {showPosterUnlockPulse ? (
+                            <div
+                              aria-hidden="true"
+                              data-testid={`mobile-poster-pulse-${slide.id}`}
+                              className="poster-unlock-pulse pointer-events-none absolute inset-0"
+                            />
+                          ) : null}
+
+                          {/* Active-Only One-Shot Direct Cloudinary Video Layer (no loop, no blob:, opacity-0 -> opacity-100 on onPlaying) */}
+                          {shouldMountVideo && videoUrl ? (
+                            <video
+                              key={`${slide.id}-${playEpochs[idx] ?? 0}`}
+                              ref={activeVideoRef}
+                              src={videoUrl}
+                              preload="auto"
+                              autoPlay={canPlaySlide}
+                              muted
+                              playsInline
+                              disablePictureInPicture
+                              disableRemotePlayback
+                              aria-hidden="true"
+                              data-testid={`mobile-video-${slide.id}`}
+                              data-video-src={videoUrl}
+                              data-video-playing={isPlaying ? 'true' : 'false'}
+                              data-video-ended={isEnded ? 'true' : 'false'}
+                              onCanPlay={(e) => {
+                                if (!canPlaySlide) return;
+                                const vid = e.currentTarget;
+                                if (vid.paused) {
+                                  attemptPlayVideo(vid, idx);
+                                }
+                              }}
+                              onPlaying={() => {
+                                setPlayingSlides((prev) =>
+                                  prev[idx] ? prev : { ...prev, [idx]: true }
+                                );
+                              }}
+                              onTimeUpdate={(e) => {
+                                const vid = e.currentTarget;
+                                if (!playingSlides[idx] && !vid.paused && vid.currentTime > 0.02) {
+                                  setPlayingSlides((prev) =>
+                                    prev[idx] ? prev : { ...prev, [idx]: true }
+                                  );
+                                }
+                              }}
+                              onEnded={() => {
+                                setEndedSlides((prev) =>
+                                  prev[idx] ? prev : { ...prev, [idx]: true }
+                                );
+                                // Hold/pause never advances; on 01..04 wait ~300ms then softly transition & play next scene
+                                if (
+                                  idx < MOBILE_HERO_SLIDES.length - 1 &&
+                                  !pausedByUserRef.current[idx] &&
+                                  holdingSlideRef.current !== idx &&
+                                  isHeroInViewRef.current &&
+                                  !isTabHiddenRef.current
+                                ) {
+                                  clearAdvanceTimer();
+                                  advanceTimerRef.current = window.setTimeout(() => {
+                                    advanceTimerRef.current = null;
+                                    if (
+                                      activeIndexRef.current === idx &&
+                                      !pausedByUserRef.current[idx] &&
+                                      holdingSlideRef.current !== idx &&
+                                      isHeroInViewRef.current &&
+                                      !isTabHiddenRef.current
+                                    ) {
+                                      selectChapter(idx + 1, {
+                                        unlockSaveData: false,
+                                        triggerEnterAnim: true,
+                                      });
+                                    }
+                                  }, AUTO_ADVANCE_DELAY_MS);
+                                }
+                              }}
+                              onError={() => {
+                                setFailedSlides((prev) =>
+                                  prev[idx] ? prev : { ...prev, [idx]: true }
+                                );
+                              }}
+                              className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none transition-opacity ease-out ${
+                                isEnded
+                                  ? 'duration-500 opacity-0'
+                                  : isVideoVisible
+                                    ? 'duration-300 opacity-100'
+                                    : 'duration-300 opacity-0'
+                              }`}
+                            />
+                          ) : null}
+
+                          {/* Seamless Bottom Feather melting lifted media edge directly into #0D0E10 floor */}
                           <div
                             aria-hidden="true"
-                            className="absolute inset-0 bg-[radial-gradient(ellipse_75%_55%_at_50%_42%,#1E2026_0%,#0D0E10_76%)]"
+                            className="pointer-events-none absolute bottom-0 inset-x-0 h-[18%] bg-gradient-to-t from-[#0D0E10] via-[#0D0E10]/72 to-transparent"
                           />
-                        )}
-
-                        {/* One-Shot Cloudinary H.264 Video Layer (no loop — attached strictly within +/-1 of activeIndex) */}
-                        <video
-                          ref={(el) => {
-                            videoRefs.current[idx] = el;
-                          }}
-                          src={loadState.shouldAttachSrc ? videoUrl : undefined}
-                          preload={loadState.preload}
-                          muted
-                          playsInline
-                          disablePictureInPicture
-                          disableRemotePlayback
-                          aria-hidden="true"
-                          data-testid={`mobile-video-${slide.id}`}
-                          data-video-ready={isVideoReady ? 'true' : 'false'}
-                          data-video-ended={isEnded ? 'true' : 'false'}
-                          data-video-preload={loadState.preload}
-                          onLoadedData={(e) => {
-                            if (e.currentTarget.readyState >= 2) {
-                              markVideoReady(idx);
-                            }
-                          }}
-                          onPlaying={() => {
-                            markVideoReady(idx);
-                            if (
-                              activeIndexRef.current === idx &&
-                              isHeroInViewRef.current &&
-                              !isTabHiddenRef.current &&
-                              !endedSlidesRef.current[idx]
-                            ) {
-                              startProgressLoop(idx);
-                            }
-                          }}
-                          onEnded={() => handleVideoEnded(idx)}
-                          onError={() => {
-                            if (loadState.shouldAttachSrc) {
-                              markVideoFailed(idx);
-                            }
-                          }}
-                          className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none transition-opacity duration-300 ease-out ${
-                            isVideoVisible ? 'opacity-100' : 'opacity-0'
-                          }`}
-                        />
-                      </>
-                    )}
-
-                    {/* Seamless Bottom Feather melting lifted media edge directly into #0D0E10 floor */}
-                    <div
-                      aria-hidden="true"
-                      className="pointer-events-none absolute bottom-0 inset-x-0 h-[18%] bg-gradient-to-t from-[#0D0E10] via-[#0D0E10]/72 to-transparent"
-                    />
+                        </div>
+                      </div>
+                    </div>
                   </div>
                 </div>
               </div>
 
-              {/* Fixed Top Legibility Scrim (protects TopBar + story bars + masks studio ceiling on 02 Viaturas) */}
+              {/* Fixed Top Legibility Scrim */}
               <div
                 aria-hidden="true"
                 className={
@@ -1065,7 +810,7 @@ export const MobileHeroShowcase = forwardRef<
                 }
               />
 
-              {/* Fixed Bottom Contrast Scrim (zero backdrop-blur over video) */}
+              {/* Fixed Bottom Contrast Scrim */}
               <div
                 aria-hidden="true"
                 className={
@@ -1075,70 +820,17 @@ export const MobileHeroShowcase = forwardRef<
                 }
               />
 
-              {/* Discreet Rever Icon Button (fades in smoothly via opacity strictly when slide clip ended) */}
-              <button
-                type="button"
-                data-testid={`mobile-replay-${slide.id}`}
-                aria-label={`Rever animação de ${slide.shortLabel}`}
-                title="Rever"
-                tabIndex={canShowReplay ? 0 : -1}
-                aria-hidden={!canShowReplay}
-                onClick={() => {
-                  if (!canShowReplay) return;
-                  markUserInteracted();
-                  restartSlide(idx);
-                }}
-                className={`absolute top-[calc(env(safe-area-inset-top)+78px)] right-4 sm:right-6 z-30 w-10 h-10 rounded-full bg-[#0D0E10]/72 border border-white/20 text-[#F8F8F6] active:bg-[#1E2026] inline-flex items-center justify-center touch-press focus-ivory cursor-pointer transition-opacity duration-300 ${
-                  canShowReplay
-                    ? 'opacity-100'
-                    : 'opacity-0 pointer-events-none'
-                }`}
-              >
-                <RotateCcw
-                  className="w-4 h-4"
-                  strokeWidth={1.85}
-                  aria-hidden="true"
-                />
-              </button>
-
-              {/* Editorial Copy + Primary Circular Arrow CTA + Discreet Swipe / Downward Cue */}
+              {/* Static Editorial Copy + Circular Arrow CTA + Quem somos cue (100% frozen position & text) */}
               <div className="pointer-events-none relative z-20 w-full h-full flex flex-col justify-end px-5 sm:px-8 pb-[max(3.75rem,calc(env(safe-area-inset-bottom)+2.75rem))] box-border">
-                <div
-                  ref={(el) => {
-                    copyParallaxRefs.current[idx] = el;
-                  }}
-                  data-testid={`mobile-parallax-copy-${slide.id}`}
-                  className="max-w-lg"
-                >
-                  <div className="pr-4 sm:pr-10">
-                    <div className="flex items-end justify-between gap-3">
-                      <h2
-                        style={{ textWrap: 'balance' }}
-                        className="font-display font-bold uppercase text-[clamp(1.85rem,7.8vw,2.65rem)] leading-[1.06] tracking-[0.065em] text-ivory antialiased"
-                      >
-                        <span>{chapter.title}</span>
-                        <span className="text-[#D91B7A] tracking-normal">.</span>
-                      </h2>
-
-                      {nextSlide ? (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            markUserInteracted();
-                            scrollTrackToSlide(idx + 1);
-                          }}
-                          aria-label={`Próxima categoria: ${nextSlide.shortLabel}`}
-                          className="pointer-events-auto min-h-[36px] -mb-0.5 pl-2 inline-flex items-center gap-0.5 font-sans text-[12px] font-normal text-[#A1A6B3]/85 active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
-                        >
-                          <span>Deslize</span>
-                          <ChevronRight
-                            className="w-3.5 h-3.5 text-[#A1A6B3]"
-                            strokeWidth={1.75}
-                            aria-hidden="true"
-                          />
-                        </button>
-                      ) : null}
-                    </div>
+                <div className="max-w-lg">
+                  <div className="pr-6 sm:pr-10">
+                    <h2
+                      style={{ textWrap: 'balance' }}
+                      className="font-display font-bold uppercase text-[clamp(1.85rem,7.8vw,2.65rem)] leading-[1.06] tracking-[0.065em] text-ivory antialiased"
+                    >
+                      <span>{chapter.title}</span>
+                      <span className="text-[#D91B7A] tracking-normal">.</span>
+                    </h2>
 
                     <p
                       className={
@@ -1155,10 +847,7 @@ export const MobileHeroShowcase = forwardRef<
                     <button
                       type="button"
                       data-testid={`mobile-scroll-down-${slide.id}`}
-                      onClick={() => {
-                        markUserInteracted();
-                        onScrollToSection('presenca');
-                      }}
+                      onClick={() => onScrollToSection('presenca')}
                       className="pointer-events-auto min-h-[44px] pr-2 inline-flex items-center gap-1.5 font-sans text-[12.5px] font-normal text-[#A1A6B3] active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
                     >
                       <span>Quem somos</span>
@@ -1177,23 +866,10 @@ export const MobileHeroShowcase = forwardRef<
                       data-testid={`mobile-cta-${slide.id}`}
                       data-cta-target={chapter.ctaTarget}
                       data-cta-style={chapter.ctaStyle}
-                      className={
-                        chapter.ctaStyle === 'icon'
-                          ? `pointer-events-auto group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory shrink-0 focus-ivory transition-[border-color,background-color,box-shadow] duration-300 ${
-                              isFinalCtaHighlighted
-                                ? 'border-white/55 shadow-[0_0_24px_rgba(247,244,239,0.22)]'
-                                : ''
-                            }`
-                          : 'pointer-events-auto group btn-glass min-h-[46px] pl-5 pr-4 rounded-full inline-flex items-center justify-center gap-2 font-sans text-[14px] font-medium text-ivory whitespace-nowrap shrink-0 focus-ivory'
-                      }
+                      className="pointer-events-auto group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory shrink-0 focus-ivory transition-[border-color,background-color,box-shadow] duration-300"
                     >
-                      {chapter.ctaStyle === 'text' ? <span>{chapter.inquiryLabel}</span> : null}
                       <ArrowUpRight
-                        className={
-                          chapter.ctaStyle === 'icon'
-                            ? 'w-5 h-5 shrink-0 text-ivory transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
-                            : 'w-4 h-4 shrink-0 text-ivory/85 transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5'
-                        }
+                        className="w-5 h-5 shrink-0 text-ivory transition-transform duration-300 group-hover:translate-x-0.5 group-hover:-translate-y-0.5"
                         strokeWidth={2}
                         aria-hidden="true"
                       />

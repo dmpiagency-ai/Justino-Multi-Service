@@ -47,6 +47,7 @@
     -moz-osx-font-smoothing: grayscale;
     -webkit-tap-highlight-color: transparent;
     overflow-x: clip;
+    overscroll-behavior-y: none;
     scrollbar-width: none;
     -ms-overflow-style: none;
   }
@@ -259,7 +260,62 @@
 }
 
 .btn-primary-solid:active {
-  transform: scale(0.98);
+  transform: scale(0.96);
+}
+
+/* Slow discreet diagonal sheen on primary Grupo VIP CTA (~7s cadence, zero extra arrows/copy) */
+@keyframes vipCtaSheen {
+  0%,
+  72% {
+    transform: translate3d(-135%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  78% {
+    opacity: 0.32;
+  }
+  92% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+  100% {
+    transform: translate3d(240%, 0, 0) skewX(-22deg);
+    opacity: 0;
+  }
+}
+
+.btn-vip-sheen {
+  position: relative;
+  overflow: hidden;
+}
+
+.btn-vip-sheen::after {
+  content: "";
+  position: absolute;
+  top: -20%;
+  bottom: -20%;
+  left: 0;
+  width: 38%;
+  pointer-events: none;
+  background: linear-gradient(
+    90deg,
+    rgba(255, 255, 255, 0) 0%,
+    rgba(255, 255, 255, 0.38) 50%,
+    rgba(255, 255, 255, 0) 100%
+  );
+  transform: translate3d(-135%, 0, 0) skewX(-22deg);
+  animation: vipCtaSheen 7.2s cubic-bezier(0.22, 1, 0.36, 1) 1.4s infinite;
+  will-change: transform, opacity;
+}
+
+/* Subtle tactile radial glow inside dark Bento Card 01 without washing out #0D0E10 */
+.bento-dark-sheen {
+  background: radial-gradient(
+    240px circle at var(--sheen-x, 72%) var(--sheen-y, 28%),
+    rgba(248, 248, 246, 0.085) 0%,
+    rgba(248, 248, 246, 0.02) 45%,
+    rgba(248, 248, 246, 0) 75%
+  );
+  transition: opacity 280ms ease;
 }
 
 /* Hover isolation: strictly fine desktop pointers only */
@@ -734,13 +790,13 @@
 
 .ed-section .ed-card-in {
   opacity: 0;
-  transform: translate3d(0, 14px, 0);
+  transform: translate3d(0, 18px, 0);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transition:
-    transform 660ms cubic-bezier(0.22, 1, 0.36, 1),
-    opacity 580ms cubic-bezier(0.22, 1, 0.36, 1),
-    border-color 220ms ease;
+    transform 640ms cubic-bezier(0.22, 1, 0.36, 1),
+    opacity 540ms cubic-bezier(0.22, 1, 0.36, 1),
+    border-color 200ms ease;
 }
 
 .ed-section .ed-bar-wrap {
@@ -759,15 +815,32 @@
   transform: translate3d(0, 0, 0);
 }
 
+.ed-section[data-revealed="true"] .ed-card-in:active {
+  transform: translate3d(0, 0, 0) scale(0.985);
+}
+
+@keyframes edRailNudge {
+  0% {
+    transform: translate3d(12px, 0, 0);
+  }
+  100% {
+    transform: translate3d(0, 0, 0);
+  }
+}
+
+.ed-section[data-revealed="true"] .ed-rail-nudge {
+  animation: edRailNudge 620ms cubic-bezier(0.22, 1, 0.36, 1) 120ms both;
+}
+
 .ed-section[data-revealed="true"] .ed-bar-wrap {
   opacity: 1;
   transform: scaleX(1);
 }
 
-/* Smooth GPU-only section entrance for ClosingChapter (06 / 06) & monumental footer wordmark */
+/* Smooth GPU-only section entrance with subtle micro-scale for ClosingChapter (06 / 06) */
 .closing-stage-reveal {
   opacity: 0;
-  transform: translate3d(0, 14px, 0);
+  transform: translate3d(0, 16px, 0) scale(0.97);
   -webkit-backface-visibility: hidden;
   backface-visibility: hidden;
   transition:
@@ -777,7 +850,7 @@
 
 .closing-stage-reveal[data-revealed="true"] {
   opacity: 1;
-  transform: translate3d(0, 0, 0);
+  transform: translate3d(0, 0, 0) scale(1);
 }
 
 .footer-wordmark-line-1 {
@@ -821,40 +894,41 @@
   }
 }
 
-/* Mobile Pocket Showcase: lightweight compositor-only Ken Burns & story progress bar */
-@keyframes mobileKenBurns {
-  0% {
-    transform: translate3d(0, 0, 0) scale(1);
-  }
+/* Mobile Pocket Showcase: discreet autoplay-blocked/save-data poster light pulse & smooth incoming media scale */
+@keyframes posterUnlockPulse {
+  0%,
   100% {
-    transform: translate3d(-1.5%, -1%, 0) scale(1.06);
+    opacity: 0.25;
+    transform: scale(0.96);
+  }
+  50% {
+    opacity: 0.65;
+    transform: scale(1.04);
   }
 }
 
-.mobile-ken-burns {
-  animation: mobileKenBurns 9s ease-out alternate infinite;
-  animation-play-state: paused;
-  will-change: transform;
-  -webkit-backface-visibility: hidden;
-  backface-visibility: hidden;
+.poster-unlock-pulse {
+  background: radial-gradient(
+    circle at 50% 45%,
+    rgba(248, 248, 246, 0.14) 0%,
+    rgba(217, 27, 122, 0.06) 38%,
+    rgba(13, 14, 16, 0) 72%
+  );
+  animation: posterUnlockPulse 2.8s ease-in-out infinite;
+  will-change: transform, opacity;
 }
 
-.mobile-ken-burns[data-ken-burns-playing="true"] {
-  animation-play-state: running;
-}
-
-@keyframes mobileStoryFill {
+@keyframes mobileHeroEnter {
   from {
-    transform: scaleX(0);
+    transform: scale(1.04);
   }
   to {
-    transform: scaleX(1);
+    transform: scale(1);
   }
 }
 
-.mobile-story-progress {
-  transform-origin: left center;
-  animation: mobileStoryFill 5.5s linear forwards;
+.mobile-hero-enter {
+  animation: mobileHeroEnter 450ms cubic-bezier(0.22, 1, 0.36, 1) both;
   will-change: transform;
 }
 
@@ -874,12 +948,42 @@
   backface-visibility: hidden;
 }
 
+@keyframes railIntroPulse {
+  0% {
+    transform: scaleY(0.75);
+    opacity: 0.6;
+  }
+  55% {
+    transform: scaleY(1.16);
+    opacity: 1;
+  }
+  100% {
+    transform: scaleY(1);
+    opacity: 1;
+  }
+}
+
+.rail-intro-pulse {
+  transform-origin: center;
+  animation: railIntroPulse 780ms cubic-bezier(0.22, 1, 0.3, 1) 260ms 1 both;
+}
+
 @media (prefers-reduced-motion: reduce) {
-  .mobile-ken-burns,
-  .mobile-story-progress,
-  .breathing-hold {
+  .poster-unlock-pulse,
+  .mobile-hero-enter,
+  .breathing-hold,
+  .mobile-scroll-parallax,
+  .rail-intro-pulse,
+  .ed-section[data-revealed="true"] .ed-rail-nudge,
+  .btn-vip-sheen::after {
     animation: none !important;
     transform: none !important;
+  }
+
+  .btn-vip-sheen::after,
+  .bento-dark-sheen,
+  .poster-unlock-pulse {
+    display: none !important;
   }
 
   .ed-section .ed-title-in,

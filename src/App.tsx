@@ -28,6 +28,7 @@ export default function App() {
   const isDesktop = useIsDesktop();
   const [activeIndex, setActiveIndex] = useState<number>(0);
   const [isEditorialActive, setIsEditorialActive] = useState<boolean>(false);
+  const [isMobileVideoPaused, setIsMobileVideoPaused] = useState<boolean>(false);
   const [isVipModalOpen, setIsVipModalOpen] = useState<boolean>(false);
   const [reducedMotion, setReducedMotion] = useState<boolean>(() =>
     typeof window !== 'undefined'
@@ -259,14 +260,17 @@ export default function App() {
   const handleSelectMobileCategory = useCallback(
     (index: number) => {
       mobileShowcaseRef.current?.selectSlide(index, { instant: true });
-      const heroEl = document.getElementById('inicio');
-      if (heroEl) {
-        heroEl.scrollIntoView({
-          behavior: reducedMotion ? 'auto' : 'smooth',
-          block: 'start',
-        });
-      } else {
-        window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+      setActiveIndex(index);
+      if (window.scrollY > 12) {
+        const heroEl = document.getElementById('inicio');
+        if (heroEl) {
+          heroEl.scrollIntoView({
+            behavior: reducedMotion ? 'auto' : 'smooth',
+            block: 'start',
+          });
+        } else {
+          window.scrollTo({ top: 0, behavior: reducedMotion ? 'auto' : 'smooth' });
+        }
       }
     },
     [reducedMotion]
@@ -297,11 +301,13 @@ export default function App() {
 
   const [isPastShowcase, setIsPastShowcase] = useState<boolean>(false);
   const [isOverLightEditorial, setIsOverLightEditorial] = useState<boolean>(false);
+  const [isRailOverLight, setIsRailOverLight] = useState<boolean>(false);
   const [isOutsideVideoHeroes, setIsOutsideVideoHeroes] = useState<boolean>(false);
   const surfaceRef = useRef({
     pastShowcase: false,
     editorialActive: false,
     overLightEditorial: false,
+    railOverLight: false,
     outsideVideoHeroes: false,
   });
 
@@ -317,6 +323,7 @@ export default function App() {
       const nextPast = rect.top <= 84;
       const nextEdActive = rect.top <= 84 && rect.bottom > 160;
       const nextLight = rect.top <= headerBandY && rect.bottom > headerBandY;
+      const nextRailLight = rect.top <= vh * 0.44 && rect.bottom > vh * 0.3;
       const nextOutside = rect.top <= vh * 0.72;
       const prev = surfaceRef.current;
 
@@ -331,6 +338,10 @@ export default function App() {
       if (prev.overLightEditorial !== nextLight) {
         prev.overLightEditorial = nextLight;
         setIsOverLightEditorial(nextLight);
+      }
+      if (prev.railOverLight !== nextRailLight) {
+        prev.railOverLight = nextRailLight;
+        setIsRailOverLight(nextRailLight);
       }
       if (prev.outsideVideoHeroes !== nextOutside) {
         prev.outsideVideoHeroes = nextOutside;
@@ -390,7 +401,9 @@ export default function App() {
   }, [isDesktop]);
 
   const isOverEditorial = isPastShowcase || activeIndex === 5;
-  const hideProgressRail = isOutsideVideoHeroes || activeIndex === 5;
+  const hideProgressRail = isDesktop
+    ? isOutsideVideoHeroes || activeIndex === 5
+    : activeIndex === 5 || isVipModalOpen;
 
   return (
     <div className="relative w-full min-h-[100svh] overflow-x-clip bg-canvas-dark text-ivory">
@@ -410,17 +423,17 @@ export default function App() {
         onScrollToStart={handleScrollToStart}
       />
 
-      {/* Fixed Right Vertical Progress Ruler — strictly desktop video hero chapters (01–05) */}
-      {isDesktop && (
-        <ProgressRail
-          activeIndex={activeIndex}
-          isEditorialActive={isEditorialActive}
-          isHidden={hideProgressRail}
-          onSelectChapter={handleScrollToChapter}
-        />
-      )}
+      {/* Fixed Right Vertical Progress Ruler — classic vertical bars for hero chapters (01–05) */}
+      <ProgressRail
+        activeIndex={activeIndex}
+        isEditorialActive={isDesktop ? isEditorialActive : isRailOverLight}
+        isHidden={hideProgressRail}
+        isMobile={!isDesktop}
+        isPaused={!isDesktop && isMobileVideoPaused}
+        onSelectChapter={handleScrollToChapter}
+      />
 
-      {/* Desktop: Continuous Canvas Showcase (01–05) | Mobile/Tablet: 100svh Pocket Swipe Showcase */}
+      {/* Desktop: Continuous Canvas Showcase (01–05) | Mobile/Tablet: 100svh Pocket Showcase */}
       <main className="w-full max-w-full">
         {isDesktop ? (
           <ContinuousShowcase
@@ -437,6 +450,7 @@ export default function App() {
             vipUrl={vipUrl}
             reducedMotion={reducedMotion}
             onActiveChapterChange={handleBecomeActive}
+            onPausedChange={setIsMobileVideoPaused}
             onScrollToSection={handleScrollToSection}
           />
         )}
@@ -444,6 +458,7 @@ export default function App() {
         <div ref={editorialRef} className="relative z-20 -mt-7 lg:-mt-[100svh]">
           <EditorialSections
             enableReveals={adaptiveBudget.enableEditorialReveals}
+            activeIndex={activeIndex}
             onSelectChapter={handleScrollToChapter}
             onSelectCategory={!isDesktop ? handleSelectMobileCategory : undefined}
           />

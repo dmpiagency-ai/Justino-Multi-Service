@@ -385,7 +385,7 @@ export function ClosingChapter({
                     type="button"
                     onClick={onOpenVipModal}
                     data-testid="closing-vip-cta"
-                    className="btn-primary-solid btn-cta-editorial min-h-[56px] w-full px-6 rounded-full bg-neo-magenta hover-magenta text-white font-display text-[15.5px] font-semibold tracking-[-0.01em] inline-flex items-center justify-between gap-3 whitespace-nowrap cursor-pointer focus-ivory"
+                    className="btn-primary-solid btn-cta-editorial btn-vip-sheen min-h-[56px] w-full px-6 rounded-full bg-[#D91B7A] hover-magenta text-white font-display text-[15.5px] font-semibold tracking-[-0.01em] inline-flex items-center justify-between gap-3 whitespace-nowrap cursor-pointer focus-ivory"
                   >
                     <span>{CLOSING_CHAPTER.ctaLabel}</span>
                     <ArrowUpRight className="cta-arrow w-[19px] h-[19px] shrink-0" strokeWidth={2} />

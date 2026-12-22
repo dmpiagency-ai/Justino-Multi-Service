@@ -19,6 +19,7 @@ import { preventTextOrphan } from '../utils/typography';
 
 interface EditorialSectionsProps {
   enableReveals?: boolean;
+  activeIndex?: number;
   onSelectChapter?: (chapterId: ChapterId) => void;
   onSelectCategory?: (index: number) => void;
 }
@@ -97,13 +98,16 @@ const FAQ_BODY_ANCHORS: Record<string, string> = {
  */
 export const EditorialSections = memo(function EditorialSections({
   enableReveals = true,
+  activeIndex = 0,
   onSelectChapter,
   onSelectCategory,
 }: EditorialSectionsProps) {
   const containerRef = useRef<HTMLDivElement | null>(null);
+  const darkCardRef = useRef<HTMLElement | null>(null);
   const timelineRef = useRef<HTMLOListElement | null>(null);
   const timelineFillRef = useRef<HTMLDivElement | null>(null);
   const dotRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const stepRowRefs = useRef<Array<HTMLLIElement | null>>([]);
   const stepLabelRefs = useRef<Array<HTMLSpanElement | null>>([]);
   const lastReachedMaskRef = useRef<number>(-1);
   const lastScaleYRef = useRef<number>(-1);
@@ -230,9 +234,15 @@ export const EditorialSections = memo(function EditorialSections({
           dot.classList.toggle('bg-[#0D0E10]', isReached);
           dot.classList.toggle('border', isReached);
           dot.classList.toggle('border-[#0D0E10]', isReached);
+          dot.classList.toggle('scale-125', isReached);
           dot.classList.toggle('bg-[#F8F8F6]', !isReached);
           dot.classList.toggle('border-[1.5px]', !isReached);
           dot.classList.toggle('border-[#0D0E10]/35', !isReached);
+          dot.classList.toggle('scale-100', !isReached);
+        }
+        const row = stepRowRefs.current[i];
+        if (row) {
+          row.dataset.stepReached = isReached ? 'true' : 'false';
         }
         const label = stepLabelRefs.current[i];
         if (label) {
@@ -266,18 +276,26 @@ export const EditorialSections = memo(function EditorialSections({
     const syncScrollProgress = () => {
       rafId = 0;
       if (prefersReducedMotion) {
-        applyTimelineVisuals(0);
+        applyTimelineVisuals(1);
         return;
       }
 
       if (latestHeight <= 0) return;
       const listRect = listEl.getBoundingClientRect();
       const firstCenter = listRect.top + latestTop;
-      const triggerY = window.innerHeight * 0.62;
+      const triggerY = window.innerHeight * 0.68;
       const raw = (triggerY - firstCenter) / latestHeight;
       const clamped = Math.max(0, Math.min(1, raw));
 
       applyTimelineVisuals(clamped);
+
+      // Subtle scroll-linked sheen drift on dark Bento Card 01 without React state
+      if (darkCardRef.current) {
+        const cardRect = darkCardRef.current.getBoundingClientRect();
+        const vh = window.innerHeight || 844;
+        const p = Math.max(0, Math.min(1, 1 - cardRect.top / vh));
+        darkCardRef.current.style.setProperty('--sheen-y', `${(22 + p * 56).toFixed(1)}%`);
+      }
     };
 
     const scheduleSync = () => {
@@ -399,14 +417,26 @@ export const EditorialSections = memo(function EditorialSections({
               data-testid="presenca-bento-grid"
               className="lg:col-span-7 grid grid-cols-2 gap-3 items-stretch"
             >
-              {/* Card 01 · Loja Física (Full-width Dark Anchor) */}
+              {/* Card 01 · Loja Física (Full-width Dark Anchor with subtle radial pointer/scroll sheen) */}
               {featuredPillar && (
                 <article
+                  ref={darkCardRef}
                   data-testid="bento-card-01"
-                  style={{ transitionDelay: '170ms' }}
-                  className="ed-card-in col-span-2 rounded-[24px] bg-[#0D0E10] text-[#F8F8F6] p-5 sm:p-6 lg:p-7 flex flex-col justify-between gap-5"
+                  onPointerDown={(e) => {
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    const x = ((e.clientX - rect.left) / Math.max(1, rect.width)) * 100;
+                    const y = ((e.clientY - rect.top) / Math.max(1, rect.height)) * 100;
+                    e.currentTarget.style.setProperty('--sheen-x', `${x.toFixed(1)}%`);
+                    e.currentTarget.style.setProperty('--sheen-y', `${y.toFixed(1)}%`);
+                  }}
+                  style={{ transitionDelay: '160ms' }}
+                  className="ed-card-in relative overflow-hidden col-span-2 rounded-[24px] bg-[#0D0E10] text-[#F8F8F6] border border-white/5 active:border-white/25 p-5 sm:p-6 lg:p-7 flex flex-col justify-between gap-5"
                 >
-                  <div className="flex items-center justify-between gap-3">
+                  <div
+                    aria-hidden="true"
+                    className="bento-dark-sheen pointer-events-none absolute inset-0"
+                  />
+                  <div className="relative z-10 flex items-center justify-between gap-3">
                     <span className="font-editorial-body text-[11.5px] font-normal tabular-nums tracking-[0.06em] text-[#8E93A0] antialiased">
                       01
                     </span>
@@ -417,7 +447,7 @@ export const EditorialSections = memo(function EditorialSections({
                     />
                   </div>
 
-                  <div>
+                  <div className="relative z-10">
                     <h3 className="font-editorial-display font-medium text-[1.22rem] sm:text-[1.4rem] lg:text-[1.5rem] leading-[1.16] tracking-[-0.024em] text-[#F8F8F6] antialiased">
                       {featuredPillar.title}
                     </h3>
@@ -445,11 +475,11 @@ export const EditorialSections = memo(function EditorialSections({
                   <article
                     key={pillar.id}
                     data-testid={`bento-card-0${idx + 2}`}
-                    style={{ transitionDelay: `${250 + idx * 80}ms` }}
+                    style={{ transitionDelay: `${230 + idx * 70}ms` }}
                     className={`ed-card-in col-span-1 h-full rounded-[20px] px-4 py-5 sm:p-5 flex flex-col justify-start text-[#0D0E10] ${
                       isStone
-                        ? 'bg-[#EAEAE6] border border-[#0D0E10]/6'
-                        : 'bg-white border border-[#0D0E10]/12 shadow-[0_1px_2px_rgba(13,14,16,0.03)]'
+                        ? 'bg-[#EAEAE6] border border-[#0D0E10]/8 active:border-[#0D0E10]/28'
+                        : 'bg-white border border-[#0D0E10]/12 active:border-[#0D0E10]/32 shadow-[0_1px_2px_rgba(13,14,16,0.03)]'
                     }`}
                   >
                     <div className="flex items-center justify-between gap-2">
@@ -550,13 +580,17 @@ export const EditorialSections = memo(function EditorialSections({
                 return (
                   <li
                     key={step.index}
+                    ref={(el) => {
+                      stepRowRefs.current[idx] = el;
+                    }}
                     data-timeline-step={idx}
+                    data-step-reached={isFirst ? 'true' : 'false'}
                     style={{ transitionDelay: `${110 + idx * 75}ms` }}
-                    className={`ed-text-in grid grid-cols-[1.75rem_1fr] gap-x-3 ${
-                      isLast ? 'pb-0' : 'pb-7'
-                    }`}
+                    className={`ed-text-in grid grid-cols-[1.75rem_1fr] gap-x-3 transition-[opacity,transform] duration-200 active:scale-[0.988] motion-reduce:!opacity-100 motion-reduce:active:scale-100 ${
+                      isFirst ? 'opacity-100' : 'opacity-65 data-[step-reached=true]:opacity-100'
+                    } ${isLast ? 'pb-0' : 'pb-7'}`}
                   >
-                    {/* Left Track Column: 10px Node with Clean #F8F8F6 Ring Break */}
+                    {/* Left Track Column: 10px Node with Clean #F8F8F6 Ring Break & subtle reached scale */}
                     <div className="relative flex justify-start">
                       <span
                         ref={(el) => {
@@ -564,10 +598,10 @@ export const EditorialSections = memo(function EditorialSections({
                         }}
                         data-reached={isFirst ? 'true' : 'false'}
                         aria-hidden="true"
-                        className={`relative z-10 ml-[4px] mt-[3px] h-2.5 w-2.5 rounded-full shrink-0 ring-4 ring-[#F8F8F6] transition-colors duration-300 motion-reduce:transition-none ${
+                        className={`relative z-10 ml-[4px] mt-[3px] h-2.5 w-2.5 rounded-full shrink-0 ring-4 ring-[#F8F8F6] transition-[transform,background-color,border-color] duration-300 motion-reduce:transition-none ${
                           isFirst
-                            ? 'bg-[#0D0E10] border border-[#0D0E10]'
-                            : 'bg-[#F8F8F6] border-[1.5px] border-[#0D0E10]/35'
+                            ? 'bg-[#0D0E10] border border-[#0D0E10] scale-125'
+                            : 'bg-[#F8F8F6] border-[1.5px] border-[#0D0E10]/35 scale-100'
                         }`}
                       />
                     </div>
@@ -629,30 +663,42 @@ export const EditorialSections = memo(function EditorialSections({
               <nav
                 aria-label="Navegar por categorias"
                 data-testid="categorias-rail"
-                className="no-scrollbar flex gap-2.5 overflow-x-auto snap-x snap-proximity scroll-pl-5 sm:scroll-pl-8 md:scroll-pl-12 lg:scroll-pl-0 px-5 sm:px-8 md:px-12 lg:px-0 py-0.5 [mask-image:linear-gradient(to_right,black_88%,transparent_100%)] lg:[mask-image:none]"
+                className="ed-rail-nudge no-scrollbar flex gap-2.5 overflow-x-auto snap-x snap-proximity scroll-pl-5 sm:scroll-pl-8 md:scroll-pl-12 lg:scroll-pl-0 px-5 sm:px-8 md:px-12 lg:px-0 py-0.5 [mask-image:linear-gradient(to_right,black_88%,transparent_100%)] lg:[mask-image:none]"
               >
-                {MEDIA_CHAPTERS.map((chapter, idx) => (
-                  <button
-                    key={chapter.id}
-                    type="button"
-                    data-category-chip={chapter.id}
-                    onClick={() => handleSelectCategory(chapter.id, idx)}
-                    className="group whitespace-nowrap shrink-0 snap-start min-h-[44px] px-4 py-2.5 rounded-full border border-[#0D0E10]/12 bg-white text-[#0D0E10] inline-flex items-center gap-2 cursor-pointer focus-ink transition-colors duration-150 hover:border-[#0D0E10]/30 active:bg-[#0D0E10] active:text-[#F8F8F6] active:border-[#0D0E10] active:scale-[0.98]"
-                  >
-                    <span className="text-[11px] font-normal tabular-nums text-[#525660] group-active:text-[#A1A6B3] transition-colors antialiased">
-                      {chapter.index}
-                    </span>
-                    <span className="font-editorial-display text-[14px] font-medium leading-none antialiased">
-                      {chapter.title}
-                    </span>
-                    <span
-                      aria-hidden="true"
-                      className="text-[11px] leading-none text-[#525660] group-active:text-[#F8F8F6] transition-colors"
+                {MEDIA_CHAPTERS.map((chapter, idx) => {
+                  const isActiveCategory = activeIndex === idx;
+                  return (
+                    <button
+                      key={chapter.id}
+                      type="button"
+                      data-category-chip={chapter.id}
+                      data-active={isActiveCategory ? 'true' : 'false'}
+                      onClick={() => handleSelectCategory(chapter.id, idx)}
+                      className={`group whitespace-nowrap shrink-0 snap-start min-h-[44px] px-4 py-2.5 rounded-full border inline-flex items-center gap-2 cursor-pointer focus-ink transition-[colors,transform,border-color,background-color] duration-150 active:bg-[#0D0E10] active:text-[#F8F8F6] active:border-[#0D0E10] active:scale-[0.95] ${
+                        isActiveCategory
+                          ? 'border-[#0D0E10]/45 bg-[#0D0E10]/[0.04] text-[#0D0E10]'
+                          : 'border-[#0D0E10]/12 bg-white text-[#0D0E10] hover:border-[#0D0E10]/30'
+                      }`}
                     >
-                      ↗
-                    </span>
-                  </button>
-                ))}
+                      <span
+                        className={`text-[11px] font-normal tabular-nums group-active:text-[#A1A6B3] transition-colors antialiased ${
+                          isActiveCategory ? 'text-[#D91B7A] font-medium' : 'text-[#525660]'
+                        }`}
+                      >
+                        {chapter.index}
+                      </span>
+                      <span className="font-editorial-display text-[14px] font-medium leading-none antialiased">
+                        {chapter.title}
+                      </span>
+                      <span
+                        aria-hidden="true"
+                        className="text-[11px] leading-none text-[#525660] group-active:text-[#F8F8F6] transition-colors"
+                      >
+                        ↗
+                      </span>
+                    </button>
+                  );
+                })}
               </nav>
             </div>
           </div>
@@ -708,9 +754,9 @@ export const EditorialSections = memo(function EditorialSections({
                     key={item.id}
                     data-faq-item={idx}
                     data-open={isOpen ? 'true' : 'false'}
-                    className={`transition-colors duration-200 ${
+                    className={`transition-[background-color,border-color,box-shadow] duration-200 ${
                       isOpen
-                        ? `${idx === 0 ? 'mb-1.5' : 'my-1.5'} rounded-2xl bg-white/85 px-[15px] -mx-4 border border-[#0D0E10]/10`
+                        ? `${idx === 0 ? 'mb-1.5' : 'my-1.5'} rounded-2xl bg-white px-[15px] -mx-4 border border-[#0D0E10]/12 shadow-[0_6px_20px_rgba(13,14,16,0.05)]`
                         : `${isBeforeOpen ? '' : 'border-b border-[#0D0E10]/10'} bg-transparent`
                     }`}
                   >
@@ -720,7 +766,7 @@ export const EditorialSections = memo(function EditorialSections({
                       aria-expanded={isOpen}
                       aria-controls={panelId}
                       onClick={() => setOpenFaqIdx((prev) => (prev === idx ? null : idx))}
-                      className="min-h-[56px] w-full flex items-start justify-between gap-4 text-left py-4 cursor-pointer focus-ink"
+                      className="min-h-[56px] w-full flex items-start justify-between gap-4 text-left py-4 cursor-pointer focus-ink transition-transform duration-150 active:scale-[0.99]"
                     >
                       <span className="flex items-start gap-3 min-w-0">
                         <span
@@ -752,8 +798,8 @@ export const EditorialSections = memo(function EditorialSections({
                       id={panelId}
                       role="region"
                       aria-labelledby={triggerId}
-                      className={`grid transition-[grid-template-rows] duration-[250ms] ease-out motion-reduce:transition-none ${
-                        isOpen ? 'grid-rows-[1fr]' : 'grid-rows-[0fr]'
+                      className={`grid transition-[grid-template-rows,opacity] duration-[260ms] ease-out motion-reduce:transition-none ${
+                        isOpen ? 'grid-rows-[1fr] opacity-100' : 'grid-rows-[0fr] opacity-0'
                       }`}
                     >
                       <div className="overflow-hidden">
