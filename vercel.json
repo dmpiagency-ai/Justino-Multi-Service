@@ -6,7 +6,7 @@
   "outputDirectory": "dist",
   "rewrites": [
     {
-      "source": "/((?!frames/|videos/|assets/|src/assets/|favicon\\.ico|favicon\\.svg|favicon-96x96\\.png|apple-touch-icon\\.png|web-app-manifest-192x192\\.png|web-app-manifest-512x512\\.png|site\\.webmanifest|robots\\.txt|sitemap\\.xml|og-justino\\.jpg).*)",
+      "source": "/((?!frames/|assets/|src/assets/|favicon\\.ico|favicon\\.svg|favicon-96x96\\.png|apple-touch-icon\\.png|web-app-manifest-192x192\\.png|web-app-manifest-512x512\\.png|site\\.webmanifest|robots\\.txt|sitemap\\.xml|og-justino\\.jpg).*)",
       "destination": "/index.html"
     }
   ],

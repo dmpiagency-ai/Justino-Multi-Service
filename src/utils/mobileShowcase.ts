@@ -268,3 +268,152 @@ export function computeSwipeParallax(rawDistance: number): SwipeParallaxState {
     copyOpacity,
   };
 }
+
+export const MOBILE_DRAG_THRESHOLD_PX = 52;
+export const MOBILE_VELOCITY_THRESHOLD_PX_MS = 0.35;
+export const MOBILE_MIN_FLICK_DISTANCE_PX = 24;
+export const MOBILE_SWIPE_TRANSITION_MS = 280;
+export const MOBILE_DRAG_MAX_OFFSET_PX = 34;
+
+export type MobileGestureMode = 'idle' | 'horizontal' | 'vertical';
+
+export function classifyPointerGestureMode(
+  dx: number,
+  dy: number,
+  currentMode: MobileGestureMode
+): MobileGestureMode {
+  if (currentMode !== 'idle') return currentMode;
+  const absX = Math.abs(dx);
+  const absY = Math.abs(dy);
+  if (absY > 10 && absY >= absX * 0.9) {
+    return 'vertical';
+  }
+  if (absX > 14 && absX > absY * 1.4) {
+    return 'horizontal';
+  }
+  return 'idle';
+}
+
+export function computeDampedDragX(
+  dx: number,
+  activeIndex: number,
+  totalSlides = MOBILE_HERO_SLIDES.length
+): number {
+  if (!Number.isFinite(dx)) return 0;
+  const atLeadingEdge = activeIndex <= 0 && dx > 0;
+  const atTrailingEdge = activeIndex >= totalSlides - 1 && dx < 0;
+  const factor = atLeadingEdge || atTrailingEdge ? 0.14 : 0.25;
+  const maxPx = atLeadingEdge || atTrailingEdge ? 20 : MOBILE_DRAG_MAX_OFFSET_PX;
+  return Math.max(-maxPx, Math.min(maxPx, dx * factor));
+}
+
+export function resolveHorizontalFlickTarget(params: {
+  dx: number;
+  elapsedMs: number;
+  activeIndex: number;
+  totalSlides?: number;
+}): number | null {
+  const total = params.totalSlides ?? MOBILE_HERO_SLIDES.length;
+  const absDx = Math.abs(params.dx);
+  const dt = Math.max(1, Number.isFinite(params.elapsedMs) ? params.elapsedMs : 1);
+  const vx = absDx / dt;
+
+  const isCommitted =
+    absDx >= MOBILE_DRAG_THRESHOLD_PX ||
+    (vx >= MOBILE_VELOCITY_THRESHOLD_PX_MS && absDx >= MOBILE_MIN_FLICK_DISTANCE_PX);
+
+  if (!isCommitted) return null;
+
+  if (params.dx < 0 && params.activeIndex < total - 1) {
+    return params.activeIndex + 1;
+  }
+  if (params.dx > 0 && params.activeIndex > 0) {
+    return params.activeIndex - 1;
+  }
+  return null;
+}
+
+export function computeVerticalCurtainState(
+  scrollY: number,
+  heroHeight: number,
+  reducedMotion = false
+): { progress: number; yPx: number; scale: number; scrimOpacity: number } {
+  const safeH = Number.isFinite(heroHeight) && heroHeight > 0 ? heroHeight : 844;
+  const safeY = Number.isFinite(scrollY) ? scrollY : 0;
+  const progress = Math.max(0, Math.min(1, safeY / safeH));
+  if (reducedMotion) {
+    return { progress, yPx: 0, scale: 1, scrimOpacity: 0 };
+  }
+  return {
+    progress,
+    yPx: progress * 54,
+    scale: 1.02 + progress * 0.06,
+    scrimOpacity: progress * 0.38,
+  };
+}
+
+export const MOBILE_VIDEO_MOUNT_DEBOUNCE_MS = 120;
+export const MOBILE_HOLD_PAUSE_DELAY_MS = 180;
+export const MOBILE_TAP_MAX_MOVE_PX = 10;
+
+export type MobilePointerState =
+  | 'idle'
+  | 'pressing'
+  | 'holding'
+  | 'horizontal_drag'
+  | 'vertical_scroll';
+
+export function getAdjacentPosterIndices(
+  activeIndex: number,
+  totalSlides = MOBILE_HERO_SLIDES.length
+): number[] {
+  if (!Number.isFinite(activeIndex) || totalSlides <= 1) return [];
+  const safeIdx = clampSlideIndex(activeIndex, totalSlides);
+  const neighbors: number[] = [];
+  if (safeIdx - 1 >= 0) neighbors.push(safeIdx - 1);
+  if (safeIdx + 1 < totalSlides) neighbors.push(safeIdx + 1);
+  return neighbors;
+}
+
+export function shouldAllowVideoMount(params: {
+  slideIndex: number;
+  activeIndex: number;
+  videoMountIndex: number;
+  reducedMotion: boolean;
+  isSaveDataLocked: boolean;
+  hasVideoUrl: boolean;
+  isFailed: boolean;
+  isBlocked: boolean;
+}): boolean {
+  return (
+    params.slideIndex === params.activeIndex &&
+    params.slideIndex === params.videoMountIndex &&
+    !params.reducedMotion &&
+    !params.isSaveDataLocked &&
+    params.hasVideoUrl &&
+    !params.isFailed &&
+    !params.isBlocked
+  );
+}
+
+export function resolvePointerReleaseAction(params: {
+  pointerState: MobilePointerState;
+  dx: number;
+  dy: number;
+  elapsedMs: number;
+  didHoldPause: boolean;
+}): 'flick_check' | 'resume_from_hold' | 'tap' | 'cancel' {
+  if (params.pointerState === 'horizontal_drag') return 'flick_check';
+  if (params.pointerState === 'vertical_scroll' || params.pointerState === 'idle') return 'cancel';
+  if (params.pointerState === 'holding' || params.didHoldPause) return 'resume_from_hold';
+  const moved = Math.hypot(params.dx, params.dy);
+  if (params.elapsedMs > MOBILE_HOLD_PAUSE_DELAY_MS && moved < MOBILE_TAP_MAX_MOVE_PX) {
+    return 'resume_from_hold';
+  }
+  if (moved < MOBILE_TAP_MAX_MOVE_PX && params.elapsedMs <= MOBILE_HOLD_PAUSE_DELAY_MS) {
+    return 'tap';
+  }
+  return 'cancel';
+}
+
+

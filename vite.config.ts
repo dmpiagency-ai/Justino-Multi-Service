@@ -79,6 +79,7 @@ export default defineConfig(() => {
       include: ['react', 'react-dom', 'react-dom/client', 'lucide-react', 'gsap', 'lenis'],
     },
     build: {
+      emptyOutDir: true,
       target: 'es2020',
       cssMinify: true,
       rollupOptions: {

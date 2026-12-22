@@ -127,7 +127,7 @@ export function ProgressRail({
                 aria-hidden="true"
                 data-testid={isActive ? 'progress-counter' : undefined}
                 data-visible={counterVisible ? 'true' : 'false'}
-                className={`pointer-events-none absolute right-5 sm:right-6 top-1/2 -translate-y-1/2 font-display text-[11px] sm:text-[11.5px] font-semibold tracking-[0.06em] whitespace-nowrap select-none tabular-nums drop-shadow-[0_1px_6px_rgba(13,14,16,0.9)] transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] will-change-transform lg:group-hover:opacity-0 ${
+                className={`pointer-events-none absolute right-5 sm:right-6 top-1/2 -translate-y-1/2 font-display text-[11px] sm:text-[11.5px] font-semibold tracking-[0.06em] whitespace-nowrap select-none tabular-nums drop-shadow-[0_1px_6px_rgba(13,14,16,0.9)] transition-[opacity,transform] duration-200 ease-[cubic-bezier(0.16,1,0.3,1)] lg:group-hover:opacity-0 ${
                   counterVisible
                     ? 'opacity-100 translate-x-0 scale-100'
                     : 'opacity-0 translate-x-2.5 scale-95'

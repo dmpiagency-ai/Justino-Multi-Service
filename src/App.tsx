@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
+import { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import Lenis from 'lenis';
 import { type ChapterId } from './data/chapters';
 import {
@@ -11,11 +11,14 @@ import { subscribeScrollInput } from './utils/scrollInput';
 import { computeAdaptiveBudget, readBrowserDeviceSignals } from './utils/deviceTier';
 import { TopBar } from './components/TopBar';
 import { ProgressRail } from './components/ProgressRail';
-import { ContinuousShowcase } from './components/ContinuousShowcase';
-import {
-  MobileHeroShowcase,
-  type MobileHeroShowcaseHandle,
-} from './components/MobileHeroShowcase';
+import type { MobileHeroShowcaseHandle } from './components/MobileHeroShowcase';
+
+const ContinuousShowcase = lazy(() =>
+  import('./components/ContinuousShowcase').then((m) => ({ default: m.ContinuousShowcase }))
+);
+const MobileHeroShowcase = lazy(() =>
+  import('./components/MobileHeroShowcase').then((m) => ({ default: m.MobileHeroShowcase }))
+);
 import { EditorialSections } from './components/EditorialSections';
 import { ClosingChapter } from './components/ClosingChapter';
 import { VipAccessModal } from './components/VipAccessModal';
@@ -324,7 +327,7 @@ export default function App() {
       const nextEdActive = rect.top <= 84 && rect.bottom > 160;
       const nextLight = rect.top <= headerBandY && rect.bottom > headerBandY;
       const nextRailLight = rect.top <= vh * 0.44 && rect.bottom > vh * 0.3;
-      const nextOutside = rect.top <= vh * 0.72;
+      const nextOutside = isDesktop ? rect.top <= vh * 0.72 : rect.top <= vh * 0.86;
       const prev = surfaceRef.current;
 
       if (prev.pastShowcase !== nextPast) {
@@ -401,9 +404,8 @@ export default function App() {
   }, [isDesktop]);
 
   const isOverEditorial = isPastShowcase || activeIndex === 5;
-  const hideProgressRail = isDesktop
-    ? isOutsideVideoHeroes || activeIndex === 5
-    : activeIndex === 5 || isVipModalOpen;
+  const hideProgressRail =
+    isOutsideVideoHeroes || activeIndex === 5 || (!isDesktop && isVipModalOpen);
 
   return (
     <div className="relative w-full min-h-[100svh] overflow-x-clip bg-canvas-dark text-ivory">
@@ -435,27 +437,36 @@ export default function App() {
 
       {/* Desktop: Continuous Canvas Showcase (01–05) | Mobile/Tablet: 100svh Pocket Showcase */}
       <main className="w-full max-w-full">
-        {isDesktop ? (
-          <ContinuousShowcase
-            reducedMotion={reducedMotion}
-            budget={adaptiveBudget}
-            hasSmoothWheel={smoothWheelEnabled}
-            vipUrl={vipUrl}
-            onActiveChapterChange={handleBecomeActive}
-            onSelectTarget={handleScrollToSection}
-          />
-        ) : (
-          <MobileHeroShowcase
-            ref={mobileShowcaseRef}
-            vipUrl={vipUrl}
-            reducedMotion={reducedMotion}
-            onActiveChapterChange={handleBecomeActive}
-            onPausedChange={setIsMobileVideoPaused}
-            onScrollToSection={handleScrollToSection}
-          />
-        )}
+        <Suspense
+          fallback={
+            <div
+              aria-hidden="true"
+              className="relative z-10 w-full h-[100svh] bg-[#0D0E10]"
+            />
+          }
+        >
+          {isDesktop ? (
+            <ContinuousShowcase
+              reducedMotion={reducedMotion}
+              budget={adaptiveBudget}
+              hasSmoothWheel={smoothWheelEnabled}
+              vipUrl={vipUrl}
+              onActiveChapterChange={handleBecomeActive}
+              onSelectTarget={handleScrollToSection}
+            />
+          ) : (
+            <MobileHeroShowcase
+              ref={mobileShowcaseRef}
+              vipUrl={vipUrl}
+              reducedMotion={reducedMotion}
+              onActiveChapterChange={handleBecomeActive}
+              onPausedChange={setIsMobileVideoPaused}
+              onScrollToSection={handleScrollToSection}
+            />
+          )}
+        </Suspense>
 
-        <div ref={editorialRef} className="relative z-20 -mt-7 lg:-mt-[100svh]">
+        <div ref={editorialRef} className="relative z-20 mt-px lg:-mt-[100svh]">
           <EditorialSections
             enableReveals={adaptiveBudget.enableEditorialReveals}
             activeIndex={activeIndex}

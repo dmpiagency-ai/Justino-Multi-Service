@@ -165,7 +165,7 @@ export function ClosingChapter({
     >
       <div
         ref={stageRef}
-        className="closing-stage-reveal relative z-10 max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 my-auto py-4 md:py-8 box-border will-change-transform"
+        className="closing-stage-reveal relative z-10 max-w-[1440px] w-full mx-auto px-5 sm:px-8 md:px-12 my-auto py-4 md:py-8 box-border"
       >
         <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 lg:gap-16 items-start">
           {/* Left Conversion Statement */}
@@ -518,13 +518,13 @@ export function ClosingChapter({
           <div className="w-full px-2 sm:px-5 md:px-8 flex flex-col items-center justify-end text-center box-border">
             <span
               ref={wordmarkLine1Ref}
-              className="footer-wordmark-text footer-wordmark-line-1 block w-full font-display font-extrabold text-[clamp(4.2rem,20.2vw,17.2rem)] leading-[0.94] tracking-[-0.048em] whitespace-nowrap will-change-transform"
+              className="footer-wordmark-text footer-wordmark-line-1 block w-full font-display font-extrabold text-[clamp(4.2rem,20.2vw,17.2rem)] leading-[0.94] tracking-[-0.048em] whitespace-nowrap"
             >
               Justino
             </span>
             <span
               ref={wordmarkLine2Ref}
-              className="footer-wordmark-text footer-wordmark-line-2 block w-full font-editorial-serif italic font-semibold text-[clamp(2.6rem,12.8vw,11.6rem)] leading-[0.96] tracking-[-0.025em] whitespace-nowrap mt-1 sm:mt-2 lg:mt-2.5 pr-2 will-change-transform"
+              className="footer-wordmark-text footer-wordmark-line-2 block w-full font-editorial-serif italic font-semibold text-[clamp(2.6rem,12.8vw,11.6rem)] leading-[0.96] tracking-[-0.025em] whitespace-nowrap mt-1 sm:mt-2 lg:mt-2.5 pr-2"
             >
               Multi-Service
             </span>

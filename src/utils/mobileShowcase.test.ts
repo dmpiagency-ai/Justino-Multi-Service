@@ -4,14 +4,21 @@ import { MEDIA_CHAPTERS } from '../data/chapters';
 import {
   MOBILE_HERO_SLIDES,
   clampSlideIndex,
+  classifyPointerGestureMode,
+  computeDampedDragX,
   computeNextAutoAdvanceIndex,
   computeSlideIndexFromScroll,
   computeSwipeParallax,
+  computeVerticalCurtainState,
   computeVideoProgress,
+  getAdjacentPosterIndices,
   getFallbackDurationSec,
   resolveChapterIndexById,
+  resolveHorizontalFlickTarget,
+  resolvePointerReleaseAction,
   resolveSlideVideoLoadState,
   resolveVideoDurationSec,
+  shouldAllowVideoMount,
   shouldAutoAdvance,
   shouldPlaySlideVideo,
   shouldTriggerOneShotAutoAdvance,
@@ -201,3 +208,126 @@ test('computeSwipeParallax stays exact at rest and guarantees zero black lateral
     assert.ok(p.copyOpacity >= 0.25 && p.copyOpacity <= 1);
   }
 });
+
+test('classifyPointerGestureMode locks vertical cleanly before horizontal steals scroll', () => {
+  assert.equal(classifyPointerGestureMode(4, 11, 'idle'), 'vertical');
+  assert.equal(classifyPointerGestureMode(10, 11, 'idle'), 'vertical');
+  assert.equal(classifyPointerGestureMode(-20, 6, 'idle'), 'horizontal');
+  assert.equal(classifyPointerGestureMode(-12, 0, 'idle'), 'idle');
+  assert.equal(classifyPointerGestureMode(30, 0, 'vertical'), 'vertical');
+});
+
+test('computeDampedDragX limits drag within +-34px and softens outer edges', () => {
+  assert.equal(computeDampedDragX(-100, 1, 5), -25);
+  assert.equal(computeDampedDragX(-300, 1, 5), -34);
+  assert.equal(computeDampedDragX(300, 0, 5), 20);
+  assert.equal(computeDampedDragX(-300, 4, 5), -20);
+});
+
+test('resolveHorizontalFlickTarget commits on distance >= 52 or fast flick >= 0.35 px/ms with >= 24px', () => {
+  assert.equal(resolveHorizontalFlickTarget({ dx: -18, elapsedMs: 30, activeIndex: 0 }), null);
+  assert.equal(resolveHorizontalFlickTarget({ dx: -28, elapsedMs: 60, activeIndex: 0 }), 1);
+  assert.equal(resolveHorizontalFlickTarget({ dx: -52, elapsedMs: 400, activeIndex: 1 }), 2);
+  assert.equal(resolveHorizontalFlickTarget({ dx: 30, elapsedMs: 60, activeIndex: 2 }), 1);
+  assert.equal(resolveHorizontalFlickTarget({ dx: 60, elapsedMs: 200, activeIndex: 0 }), null);
+  assert.equal(resolveHorizontalFlickTarget({ dx: -60, elapsedMs: 200, activeIndex: 4 }), null);
+});
+
+test('computeVerticalCurtainState maps scrollY to 0..54px, scale 1.02..1.08, and scrim 0..0.38', () => {
+  const start = computeVerticalCurtainState(0, 844, false);
+  assert.equal(start.yPx, 0);
+  assert.equal(start.scale, 1.02);
+  assert.equal(start.scrimOpacity, 0);
+
+  const end = computeVerticalCurtainState(844, 844, false);
+  assert.equal(end.yPx, 54);
+  assert.equal(end.scale, 1.08);
+  assert.equal(end.scrimOpacity, 0.38);
+
+  const reduced = computeVerticalCurtainState(422, 844, true);
+  assert.equal(reduced.yPx, 0);
+  assert.equal(reduced.scale, 1);
+  assert.equal(reduced.scrimOpacity, 0);
+});
+
+test('getAdjacentPosterIndices returns only valid immediate neighbors', () => {
+  assert.deepEqual(getAdjacentPosterIndices(0, 5), [1]);
+  assert.deepEqual(getAdjacentPosterIndices(2, 5), [1, 3]);
+  assert.deepEqual(getAdjacentPosterIndices(4, 5), [3]);
+  assert.deepEqual(getAdjacentPosterIndices(0, 1), []);
+});
+
+test('shouldAllowVideoMount enforces strict single-decoder and 120ms flick debounce', () => {
+  const base = {
+    slideIndex: 2,
+    activeIndex: 2,
+    videoMountIndex: 2,
+    reducedMotion: false,
+    isSaveDataLocked: false,
+    hasVideoUrl: true,
+    isFailed: false,
+    isBlocked: false,
+  };
+  assert.equal(shouldAllowVideoMount(base), true);
+  assert.equal(shouldAllowVideoMount({ ...base, videoMountIndex: 0 }), false);
+  assert.equal(shouldAllowVideoMount({ ...base, slideIndex: 1 }), false);
+  assert.equal(shouldAllowVideoMount({ ...base, reducedMotion: true }), false);
+  assert.equal(shouldAllowVideoMount({ ...base, isSaveDataLocked: true }), false);
+  assert.equal(shouldAllowVideoMount({ ...base, isFailed: true }), false);
+  assert.equal(shouldAllowVideoMount({ ...base, isBlocked: true }), false);
+});
+
+test('resolvePointerReleaseAction deterministically maps tap, hold, flick, and vertical cancel', () => {
+  assert.equal(
+    resolvePointerReleaseAction({
+      pointerState: 'pressing',
+      dx: 3,
+      dy: -4,
+      elapsedMs: 110,
+      didHoldPause: false,
+    }),
+    'tap'
+  );
+  assert.equal(
+    resolvePointerReleaseAction({
+      pointerState: 'holding',
+      dx: 2,
+      dy: 2,
+      elapsedMs: 320,
+      didHoldPause: true,
+    }),
+    'resume_from_hold'
+  );
+  assert.equal(
+    resolvePointerReleaseAction({
+      pointerState: 'horizontal_drag',
+      dx: -60,
+      dy: 4,
+      elapsedMs: 140,
+      didHoldPause: false,
+    }),
+    'flick_check'
+  );
+  assert.equal(
+    resolvePointerReleaseAction({
+      pointerState: 'vertical_scroll',
+      dx: 0,
+      dy: 45,
+      elapsedMs: 150,
+      didHoldPause: false,
+    }),
+    'cancel'
+  );
+  assert.equal(
+    resolvePointerReleaseAction({
+      pointerState: 'pressing',
+      dx: 12,
+      dy: 0,
+      elapsedMs: 120,
+      didHoldPause: false,
+    }),
+    'cancel'
+  );
+});
+
+

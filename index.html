@@ -48,13 +48,22 @@
     />
     <meta name="twitter:image" content="/og-justino.jpg" />
 
-    <!-- Critical Hero First-Frame & Master Manifest Preload -->
+    <!-- Critical Hero First-Frame & Master Manifest Preload (viewport-scoped so mobile never fetches unused desktop assets) -->
+    <link
+      rel="preload"
+      as="image"
+      href="/frames/smartphones/frame_060.webp"
+      type="image/webp"
+      fetchpriority="high"
+      media="(max-width: 1023px)"
+    />
     <link
       rel="preload"
       as="image"
       href="/frames/smartphones/poster.webp"
       type="image/webp"
       fetchpriority="high"
+      media="(min-width: 1024px)"
     />
     <link
       rel="preload"
@@ -62,6 +71,7 @@
       href="/frames/manifest.json"
       type="application/json"
       crossorigin="anonymous"
+      media="(min-width: 1024px)"
     />
 
     <!-- CDN Preconnect for Zero-Delay Mobile Video Streaming -->
