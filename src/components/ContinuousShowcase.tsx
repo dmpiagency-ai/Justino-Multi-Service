@@ -21,6 +21,7 @@ import {
   lerpProgress,
   progressToFrameIndex,
   resolveChapterCtaUrl,
+  resolveHysteresisChapterIndex,
   stepResponsiveScrollProgress,
   type CoverDrawRect,
   type TransitionKind,
@@ -829,7 +830,7 @@ export function ContinuousShowcase({
       rt.decodeRevision += 1;
     }
 
-    const loadChapterFrames = async (idx: number) => {
+    const loadChapterFrames = async (idx: number, phase: 'keyframes' | 'full') => {
       const chapter = MEDIA_CHAPTERS[idx];
       const rt = runtimesRef.current[idx];
       const manifest = rt?.manifest;
@@ -901,11 +902,13 @@ export function ContinuousShowcase({
       }
 
       const pass1KeyframeCount = Math.ceil(effectiveCount / Math.max(1, currentBudget.keyframeStride)) + 2;
+      const targetLen =
+        phase === 'keyframes' ? Math.min(decodeOrder.length, pass1KeyframeCount) : decodeOrder.length;
       const batchSize = currentBudget.decodeBatchSize;
-      for (let offset = 1; offset < decodeOrder.length; offset += batchSize) {
+      for (let offset = 1; offset < targetLen; offset += batchSize) {
         if (isStale()) return;
         const batchIndices: number[] = [];
-        for (let j = offset; j < Math.min(offset + batchSize, decodeOrder.length); j++) {
+        for (let j = offset; j < Math.min(offset + batchSize, targetLen); j++) {
           const frameIdx = decodeOrder[j];
           if (!rt.frames[frameIdx]) batchIndices.push(frameIdx);
         }
@@ -929,8 +932,7 @@ export function ContinuousShowcase({
         wakeLoopRef.current();
 
         // Pass-1 keyframes rush through so 0..100% scrubbing works immediately;
-        // Pass-2 in-between frames pause completely while the user's thumb is actively dragging
-        // or while the showcase is off-screen so scrolling never fights background decoding.
+        // Pass-2 in-between frames yield gently while actively dragging or off-screen.
         if (offset >= pass1KeyframeCount) {
           let waitLoops = 0;
           while (
@@ -954,7 +956,7 @@ export function ContinuousShowcase({
         }
       }
 
-      if (!isStale()) {
+      if (phase === 'full' && !isStale()) {
         rt.loadedAll = true;
       }
     };
@@ -967,13 +969,16 @@ export function ContinuousShowcase({
         arr.indexOf(i) === pos
     );
 
+    // 2-phase priority: warm Pass-1 keyframes for active N AND incoming N+1 first so the next
+    // chapter is already decoded before the user reaches the transition boundary, then fill Pass-2.
     const run = async () => {
-      if (priorityIndices.length > 0) {
-        await loadChapterFrames(priorityIndices[0]);
+      for (let k = 0; k < priorityIndices.length; k++) {
+        if (cancelled) return;
+        await loadChapterFrames(priorityIndices[k], 'keyframes');
       }
-      for (let k = 1; k < priorityIndices.length; k++) {
-        if (cancelled) break;
-        await loadChapterFrames(priorityIndices[k]);
+      for (let k = 0; k < priorityIndices.length; k++) {
+        if (cancelled) return;
+        await loadChapterFrames(priorityIndices[k], 'full');
       }
     };
 
@@ -1110,9 +1115,8 @@ export function ContinuousShowcase({
     const stageEl = stageRef.current;
     const canvas = canvasRef.current;
     if (!stageEl || !canvas) return;
-    const ctx =
-      canvas.getContext('2d', { alpha: false, desynchronized: true }) ??
-      canvas.getContext('2d', { alpha: false });
+    // Standard double-buffered opaque 2D canvas (avoids desynchronized front-buffer tearing/flash on mobile)
+    const ctx = canvas.getContext('2d', { alpha: false });
     if (!ctx) return;
 
     const a = animRef.current;
@@ -1242,6 +1246,7 @@ export function ContinuousShowcase({
     let cachedScratchHMask: CanvasGradient | null = null;
     let cachedScratchVMaskStd: CanvasGradient | null = null;
     let cachedScratchVMaskCar: CanvasGradient | null = null;
+    let cachedScratchVMaskImoveis: CanvasGradient | null = null;
     let cachedScratchMobileHMask: CanvasGradient | null = null;
     let cachedScratchMobileVMaskStd: CanvasGradient | null = null;
     let cachedScratchMobileVMaskCar: CanvasGradient | null = null;
@@ -1259,6 +1264,7 @@ export function ContinuousShowcase({
         scratchMaskW = sw;
         scratchMaskH = sh;
 
+        // Exact pixel-for-pixel stop parity with settled edge feathers (zero boundary pop at trans start/end)
         cachedScratchHMask = scratchCtx.createLinearGradient(0, 0, sw, 0);
         cachedScratchHMask.addColorStop(0, 'rgba(0,0,0,0)');
         cachedScratchHMask.addColorStop(0.24, 'rgba(0,0,0,1)');
@@ -1267,18 +1273,23 @@ export function ContinuousShowcase({
 
         cachedScratchVMaskStd = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchVMaskStd.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchVMaskStd.addColorStop(0.18, 'rgba(0,0,0,1)');
+        cachedScratchVMaskStd.addColorStop(0.16, 'rgba(0,0,0,1)');
         cachedScratchVMaskStd.addColorStop(0.84, 'rgba(0,0,0,1)');
         cachedScratchVMaskStd.addColorStop(1, 'rgba(0,0,0,0)');
 
         cachedScratchVMaskCar = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchVMaskCar.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchVMaskCar.addColorStop(0.28, 'rgba(0,0,0,1)');
+        cachedScratchVMaskCar.addColorStop(0.24, 'rgba(0,0,0,1)');
         cachedScratchVMaskCar.addColorStop(0.84, 'rgba(0,0,0,1)');
         cachedScratchVMaskCar.addColorStop(1, 'rgba(0,0,0,0)');
 
-        // Mobile portrait composite feathering: eliminates any tilted studio-backdrop border edge
-        // or dark overlay seam bands during chapter transitions while keeping subjects crisp.
+        cachedScratchVMaskImoveis = scratchCtx.createLinearGradient(0, 0, 0, sh);
+        cachedScratchVMaskImoveis.addColorStop(0, 'rgba(0,0,0,0)');
+        cachedScratchVMaskImoveis.addColorStop(0.16, 'rgba(0,0,0,1)');
+        cachedScratchVMaskImoveis.addColorStop(0.76, 'rgba(0,0,0,1)');
+        cachedScratchVMaskImoveis.addColorStop(1, 'rgba(0,0,0,0)');
+
+        // Mobile portrait composite masks aligned exactly to settled top (12%/20%) & bottom (14%) feathers
         cachedScratchMobileHMask = scratchCtx.createLinearGradient(0, 0, sw, 0);
         cachedScratchMobileHMask.addColorStop(0, 'rgba(0,0,0,0)');
         cachedScratchMobileHMask.addColorStop(0.14, 'rgba(0,0,0,1)');
@@ -1287,14 +1298,16 @@ export function ContinuousShowcase({
 
         cachedScratchMobileVMaskStd = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchMobileVMaskStd.addColorStop(0, 'rgba(0,0,0,0)');
-        cachedScratchMobileVMaskStd.addColorStop(0.24, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskStd.addColorStop(0.82, 'rgba(0,0,0,1)');
+        cachedScratchMobileVMaskStd.addColorStop(0.12, 'rgba(0,0,0,1)');
+        cachedScratchMobileVMaskStd.addColorStop(0.86, 'rgba(0,0,0,1)');
         cachedScratchMobileVMaskStd.addColorStop(1, 'rgba(0,0,0,0)');
 
         cachedScratchMobileVMaskCar = scratchCtx.createLinearGradient(0, 0, 0, sh);
         cachedScratchMobileVMaskCar.addColorStop(0, 'rgba(0,0,0,0)');
+        cachedScratchMobileVMaskCar.addColorStop(0.12, 'rgba(0,0,0,0.06)');
+        cachedScratchMobileVMaskCar.addColorStop(0.2, 'rgba(0,0,0,0.45)');
         cachedScratchMobileVMaskCar.addColorStop(0.28, 'rgba(0,0,0,1)');
-        cachedScratchMobileVMaskCar.addColorStop(0.82, 'rgba(0,0,0,1)');
+        cachedScratchMobileVMaskCar.addColorStop(0.86, 'rgba(0,0,0,1)');
         cachedScratchMobileVMaskCar.addColorStop(1, 'rgba(0,0,0,0)');
       } else {
         scratchCtx.clearRect(0, 0, sw, sh);
@@ -1360,7 +1373,12 @@ export function ContinuousShowcase({
             scratchCtx.fillStyle = cachedScratchHMask;
             scratchCtx.fillRect(0, 0, sw, sh);
           }
-          const vMask = chapterId === 'viaturas' ? cachedScratchVMaskCar : cachedScratchVMaskStd;
+          const vMask =
+            chapterId === 'viaturas'
+              ? cachedScratchVMaskCar
+              : chapterId === 'imoveis'
+                ? cachedScratchVMaskImoveis
+                : cachedScratchVMaskStd;
           if (vMask) {
             scratchCtx.fillStyle = vMask;
             scratchCtx.fillRect(0, 0, sw, sh);
@@ -1471,7 +1489,9 @@ export function ContinuousShowcase({
           blitBlended(scratchCtx, source, blendSource, blendT, 0, 0, sw, sh);
 
           scratchCtx.globalCompositeOperation = 'destination-in';
-          if (cachedScratchMobileHMask && scratchMaskW === sw && scratchMaskH === sh) {
+          const needsLateralMask =
+            drawX > 2 || drawX + drawW < logicalW - 2 || Math.abs(extraRotateRad) > 0.002;
+          if (needsLateralMask && cachedScratchMobileHMask && scratchMaskW === sw && scratchMaskH === sh) {
             scratchCtx.fillStyle = cachedScratchMobileHMask;
             scratchCtx.fillRect(0, 0, sw, sh);
           }
@@ -1676,10 +1696,15 @@ export function ContinuousShowcase({
       const story = computeContinuousStoryFrame(a.currentProgress, MEDIA_CHAPTERS.length);
       const isDesktop = logicalW >= 1024;
 
-      if (story.activeIndex !== a.lastReportedIndex) {
-        a.lastReportedIndex = story.activeIndex;
-        setActiveIndex(story.activeIndex);
-        onActiveChangeRef.current(story.activeIndex);
+      const stableActiveIndex = resolveHysteresisChapterIndex(
+        a.currentProgress,
+        a.lastReportedIndex,
+        MEDIA_CHAPTERS.length
+      );
+      if (stableActiveIndex !== a.lastReportedIndex) {
+        a.lastReportedIndex = stableActiveIndex;
+        setActiveIndex(stableActiveIndex);
+        onActiveChangeRef.current(stableActiveIndex);
       }
 
       const activeChState = story.chapters[story.activeIndex];
@@ -1768,8 +1793,10 @@ export function ContinuousShowcase({
             isDesktop
           );
 
+          const useDualComposite = trans.outAlpha > 0.002 && trans.inAlpha > 0.002;
+
           // 1. Outgoing scene stays in live motion while executing its unique chapter exit
-          if (fromPicked.source && trans.outAlpha > 0.01) {
+          if (fromPicked.source && trans.outAlpha > 0.002) {
             ctx.save();
             ctx.globalAlpha = trans.outAlpha;
             drawSourceOnContext(
@@ -1781,7 +1808,7 @@ export function ContinuousShowcase({
               fromRt.frameCount > 0,
               vec.outOffsetX,
               vec.outOffsetY,
-              true,
+              useDualComposite || Math.abs(vec.outRotateRad) > 0.001,
               vec.outRotateRad,
               fromPicked.blendSource,
               fromPicked.blendT
@@ -1790,7 +1817,7 @@ export function ContinuousShowcase({
           }
 
           // 2. Incoming scene is already alive and inherits exact camera momentum (zero hard clip cut!)
-          if (toPicked.source && trans.inAlpha > 0.01) {
+          if (toPicked.source && trans.inAlpha > 0.002) {
             ctx.save();
             ctx.globalAlpha = trans.inAlpha;
             drawSourceOnContext(
@@ -1802,7 +1829,7 @@ export function ContinuousShowcase({
               toRt.frameCount > 0,
               vec.inOffsetX,
               vec.inOffsetY,
-              true,
+              useDualComposite || Math.abs(vec.inRotateRad) > 0.001,
               vec.inRotateRad,
               toPicked.blendSource,
               toPicked.blendT
@@ -1877,12 +1904,31 @@ export function ContinuousShowcase({
         ctx.restore();
 
         if (casActive && enhancer) {
-          const activeChapterId = MEDIA_CHAPTERS[story.activeIndex]?.id;
-          const enhancerParams = resolveHeroEnhancerParams(budgetRef.current.tier, {
-            isMobileViewport: logicalW < 768,
+          const isMobVp = logicalW < 768;
+          let enhancerParams = resolveHeroEnhancerParams(budgetRef.current.tier, {
+            isMobileViewport: isMobVp,
             downgraded: casDowngraded,
-            chapterId: activeChapterId,
+            chapterId: MEDIA_CHAPTERS[story.activeIndex]?.id,
           });
+          if (trans && enhancerParams.enabled) {
+            const fromP = resolveHeroEnhancerParams(budgetRef.current.tier, {
+              isMobileViewport: isMobVp,
+              downgraded: casDowngraded,
+              chapterId: MEDIA_CHAPTERS[trans.fromIndex]?.id,
+            });
+            const toP = resolveHeroEnhancerParams(budgetRef.current.tier, {
+              isMobileViewport: isMobVp,
+              downgraded: casDowngraded,
+              chapterId: MEDIA_CHAPTERS[trans.toIndex]?.id,
+            });
+            const mt = trans.progress;
+            enhancerParams = {
+              enabled: true,
+              sharpness: fromP.sharpness + (toP.sharpness - fromP.sharpness) * mt,
+              clarity: fromP.clarity + (toP.clarity - fromP.clarity) * mt,
+              vibrance: fromP.vibrance + (toP.vibrance - fromP.vibrance) * mt,
+            };
+          }
           const presented = enhancer.present(canvas, enhancerParams);
           if (presented) {
             if (glCanvas && glCanvas.style.opacity !== '1') {
@@ -2164,6 +2210,8 @@ export function ContinuousShowcase({
               dynamicDprCeiling = isMobile ? 1 : 1.25;
               dynamicSmoothing = isMobile ? 'low' : 'medium';
               syncSize(true);
+              a.needsDraw = false;
+              renderFrame();
             }
           }
         }

@@ -914,6 +914,31 @@ test('computeSubFrameBlend crossfades strictly inside (0.04, 0.96) and MovingAve
   assert.equal(slowGuard.isTripped(), true);
 });
 
+test('resolveHysteresisChapterIndex suppresses micro-oscillation strobing across chapter seams while allowing clean crossings and jumps', async () => {
+  const { resolveHysteresisChapterIndex } = await import('./scrolly');
 
+  // Staying on chapter 0: ±0.5px–1px micro-tremors around 0.20 (within ±0.008 deadband) never strobe to 1
+  let active = 0;
+  for (const p of [0.199, 0.2005, 0.1995, 0.202, 0.205, 0.2079, 0.1998]) {
+    active = resolveHysteresisChapterIndex(p, active, 5);
+    assert.equal(active, 0, `Expected chapter 0 to hold across micro-tremor at p=${p}`);
+  }
 
+  // Crossing beyond 0.20 + 0.008 advances cleanly to chapter 1
+  active = resolveHysteresisChapterIndex(0.2085, active, 5);
+  assert.equal(active, 1);
 
+  // Once on chapter 1: micro-tremors back across 0.20 down to 0.1921 stay locked on chapter 1
+  for (const p of [0.201, 0.1995, 0.2002, 0.195, 0.1921]) {
+    active = resolveHysteresisChapterIndex(p, active, 5);
+    assert.equal(active, 1, `Expected chapter 1 to hold across micro-tremor at p=${p}`);
+  }
+
+  // Crossing below 0.20 - 0.008 steps back cleanly to chapter 0
+  active = resolveHysteresisChapterIndex(0.1915, active, 5);
+  assert.equal(active, 0);
+
+  // Large anchor jumps snap immediately without deadband lag
+  assert.equal(resolveHysteresisChapterIndex(0.85, 0, 5), 4);
+  assert.equal(resolveHysteresisChapterIndex(0.05, 4, 5), 0);
+});

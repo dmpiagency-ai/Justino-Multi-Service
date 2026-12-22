@@ -477,6 +477,34 @@ export function computeDirectShowcaseProgress(
   };
 }
 
+/**
+ * Resolves the reported active chapter index with a symmetric deadband (`±halfBand`)
+ * around each chapter boundary (`0.20, 0.40, 0.60, 0.80`) so slow finger micro-tremors
+ * (`±0.5px–1px`) hovering on a seam never strobe `activeIndex`, ambient glow, or frame preloading.
+ */
+export function resolveHysteresisChapterIndex(
+  globalProgress: number,
+  currentIndex: number,
+  chapterCount: number,
+  halfBand = 0.008
+): number {
+  const count = Math.max(1, Math.floor(chapterCount));
+  const p = clampProgress(globalProgress);
+  const rawIdx = Math.min(count - 1, Math.floor(p * count));
+  const safeCurrent = Math.max(0, Math.min(count - 1, Math.floor(currentIndex)));
+  if (rawIdx === safeCurrent) return safeCurrent;
+
+  const seg = 1 / count;
+  const band = Math.max(0, Math.min(seg * 0.2, halfBand));
+  const lower = safeCurrent * seg - band;
+  const upper = (safeCurrent + 1) * seg + band;
+
+  if (p > lower && p < upper) {
+    return safeCurrent;
+  }
+  return rawIdx;
+}
+
 
 /**
  * Maps a single continuous global scroll progress [0..1] across N chapters into
