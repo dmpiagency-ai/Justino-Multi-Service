@@ -74,11 +74,6 @@ function onTouchStart() {
   setModality('touch', true);
 }
 
-function onTouchMove() {
-  lastTouchTimeMs = performance.now();
-  setModality('touch', true);
-}
-
 function onTouchEnd() {
   lastTouchTimeMs = performance.now();
   setModality('touch', false);
@@ -123,7 +118,6 @@ function attachGlobalListeners() {
   syncRootAttribute();
 
   window.addEventListener('touchstart', onTouchStart, { passive: true, capture: true });
-  window.addEventListener('touchmove', onTouchMove, { passive: true, capture: true });
   window.addEventListener('touchend', onTouchEnd, { passive: true, capture: true });
   window.addEventListener('touchcancel', onTouchEnd, { passive: true, capture: true });
   window.addEventListener('pointerdown', onPointerDown, { passive: true, capture: true });
@@ -136,7 +130,6 @@ function detachGlobalListeners() {
   attached = false;
 
   window.removeEventListener('touchstart', onTouchStart, { capture: true });
-  window.removeEventListener('touchmove', onTouchMove, { capture: true });
   window.removeEventListener('touchend', onTouchEnd, { capture: true });
   window.removeEventListener('touchcancel', onTouchEnd, { capture: true });
   window.removeEventListener('pointerdown', onPointerDown, { capture: true });

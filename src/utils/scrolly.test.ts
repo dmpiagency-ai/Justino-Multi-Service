@@ -775,5 +775,52 @@ test('computeMobilePortraitDrawRect prevents horizontal bleeding on tall phones 
   assert.equal(Math.round(tablet.dx), 96);
 });
 
+test('computeDirectShowcaseProgress maps native scrollY directly to story and exit curtain with zero desync', async () => {
+  const { computeDirectShowcaseProgress } = await import('./scrolly');
+  const { computeAdaptiveBudget } = await import('./deviceTier');
+
+  // At top of track
+  assert.deepEqual(computeDirectShowcaseProgress(0, 0, 4400, 844), {
+    storyProgress: 0,
+    curtainProgress: 0,
+  });
+
+  // Halfway through story chapters (01-05): curtain remains strictly 0
+  assert.deepEqual(computeDirectShowcaseProgress(2200, 0, 4400, 844), {
+    storyProgress: 0.5,
+    curtainProgress: 0,
+  });
+
+  // Exactly when white editorial curtain enters
+  assert.deepEqual(computeDirectShowcaseProgress(4400, 0, 4400, 844), {
+    storyProgress: 1,
+    curtainProgress: 0,
+  });
+
+  // Halfway through rising white curtain
+  const midCurtain = computeDirectShowcaseProgress(4400 + 422, 0, 4400, 844);
+  assert.equal(midCurtain.storyProgress, 1);
+  assert.equal(midCurtain.curtainProgress, 0.5);
+
+  // Past end of showcase track: clamped cleanly to [1, 1]
+  assert.deepEqual(computeDirectShowcaseProgress(9000, 0, 4400, 844), {
+    storyProgress: 1,
+    curtainProgress: 1,
+  });
+
+  // Mobile/tablet viewports (<1024px) never enable smooth-wheel libraries, even in DevTools mobile emulation
+  const mobileDevTools = computeAdaptiveBudget({
+    viewportWidth: 390,
+    devicePixelRatio: 3,
+    isCoarsePointer: false,
+    deviceMemoryGb: 8,
+    hardwareConcurrency: 8,
+  });
+  assert.equal(mobileDevTools.useSmoothWheel, false);
+  assert.ok(mobileDevTools.dprCap <= 1.5);
+  assert.ok(mobileDevTools.maxDecodeHeight <= 960);
+});
+
+
 
 

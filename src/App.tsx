@@ -35,11 +35,9 @@ export default function App() {
   const [viewportWidth, setViewportWidth] = useState<number>(() =>
     typeof window !== 'undefined' ? window.innerWidth : 1440
   );
-  const [mouseWheelDetected, setMouseWheelDetected] = useState<boolean>(false);
 
   const lenisRef = useRef<Lenis | null>(null);
   const editorialRef = useRef<HTMLDivElement | null>(null);
-  const pendingWheelDeltaRef = useRef<number>(0);
   const isVipModalOpenRef = useRef<boolean>(isVipModalOpen);
   isVipModalOpenRef.current = isVipModalOpen;
 
@@ -71,7 +69,9 @@ export default function App() {
         lastW = w;
         lastH = h;
         setViewportWidth(w);
-        ScrollTrigger.refresh();
+        if (w >= 1024) {
+          ScrollTrigger.refresh();
+        }
       }, 180);
     };
     window.addEventListener('resize', onResize, { passive: true });
@@ -94,8 +94,13 @@ export default function App() {
   );
 
   const isMobileLayout = viewportWidth < 1024;
+  // Strictly 100% native OS scrolling on touch / coarse-pointer / mobile viewports:
+  // Lenis is mounted ONLY on fine-pointer desktop screens and NEVER attaches wheel/touchmove preventDefault on mobile.
   const smoothWheelEnabled =
-    !reducedMotion && (adaptiveBudget.useSmoothWheel || mouseWheelDetected);
+    !reducedMotion &&
+    !isMobileLayout &&
+    !adaptiveBudget.isCoarsePointer &&
+    adaptiveBudget.useSmoothWheel;
 
   // Attach global real-time input modality detector (mouse-wheel | trackpad | touch | keyboard)
   useEffect(() => {
@@ -103,56 +108,25 @@ export default function App() {
     return unsubscribe;
   }, []);
 
-  // On coarse-pointer mobile viewports (e.g. mobile browser with USB/BT mouse or DevTools mobile mode),
-  // keep zero Lenis overhead for pure finger touch, and activate smooth wheel on the first real mouse-wheel spin
-  useEffect(() => {
-    if (smoothWheelEnabled || reducedMotion) return;
-
-    let lastProbeWheelAt = 0;
-    const onFirstMouseWheel = (e: WheelEvent) => {
-      if (e.ctrlKey || isVipModalOpenRef.current) return;
-      if (document.querySelector('[data-testid="nav-menu-overlay"]')) return;
-
-      const now = performance.now();
-      const interval = lastProbeWheelAt > 0 ? now - lastProbeWheelAt : 120;
-      lastProbeWheelAt = now;
-      const kind = classifyWheelInput(e.deltaY, e.deltaX, e.deltaMode, interval);
-      if (kind !== 'mouse-wheel') return;
-
-      const linePx =
-        e.deltaMode === 1 ? e.deltaY * 33 : e.deltaMode === 2 ? e.deltaY * window.innerHeight : e.deltaY;
-      e.preventDefault();
-      pendingWheelDeltaRef.current += linePx * (window.innerWidth < 1024 ? 0.68 : 0.9);
-      setMouseWheelDetected(true);
-    };
-
-    window.addEventListener('wheel', onFirstMouseWheel, { passive: false });
-    return () => {
-      window.removeEventListener('wheel', onFirstMouseWheel);
-    };
-  }, [smoothWheelEnabled, reducedMotion]);
-
-  // Run Lenis smoothing ONLY for discrete notched mouse wheels; trackpads & touch use native OS momentum
+  // Run Lenis smoothing ONLY for discrete notched desktop mouse wheels; touch & mobile use 100% native scroll
   useEffect(() => {
     if (!smoothWheelEnabled) {
-      lenisRef.current?.destroy();
-      lenisRef.current = null;
-      ScrollTrigger.refresh();
+      if (lenisRef.current) {
+        lenisRef.current.destroy();
+        lenisRef.current = null;
+      }
       return;
     }
 
     let lastWheelAt = 0;
     const lenis = new Lenis({
-      // Mobile viewport has shorter pixel story track than desktop monitors while physical mouse wheels
-      // emit fixed 100-120px per notch — calibrate multiplier & glide duration specifically on mobile view
-      duration: isMobileLayout ? 0.78 : 0.68,
+      duration: 0.68,
       easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
       smoothWheel: true,
-      wheelMultiplier: isMobileLayout ? 0.68 : 0.9,
+      wheelMultiplier: 0.9,
       syncTouch: false,
       virtualScroll: ({ deltaX, deltaY, event }) => {
         if (event.type.includes('touch')) {
-          // On hybrid touchscreens, let native 120Hz finger drag & momentum win unconditionally
           lenis.reset();
           return false;
         }
@@ -175,20 +149,6 @@ export default function App() {
     });
     lenisRef.current = lenis;
 
-    if (pendingWheelDeltaRef.current !== 0) {
-      const queued = pendingWheelDeltaRef.current;
-      pendingWheelDeltaRef.current = 0;
-      const maxScroll = Math.max(
-        0,
-        document.documentElement.scrollHeight - window.innerHeight
-      );
-      const targetY = Math.max(0, Math.min(maxScroll, window.scrollY + queued));
-      lenis.scrollTo(targetY, {
-        duration: isMobileLayout ? 0.78 : 0.68,
-        easing: (t: number) => Math.min(1, 1.001 - Math.pow(2, -10 * t)),
-      });
-    }
-
     lenis.on('scroll', ScrollTrigger.update);
 
     const onTick = (time: number) => {
@@ -200,7 +160,7 @@ export default function App() {
     // Coordinate keyboard navigation so Arrow/Page/Space/Home/End never fight Lenis momentum
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.metaKey || e.ctrlKey || e.altKey || e.defaultPrevented) return;
-      if (isVipModalOpen) return;
+      if (isVipModalOpenRef.current) return;
       if (document.querySelector('[data-testid="nav-menu-overlay"]')) return;
       const target = e.target as HTMLElement | null;
       if (!isScrollNavigationKey(e.key, target?.tagName, Boolean(target?.isContentEditable))) {
@@ -249,7 +209,7 @@ export default function App() {
       lenis.destroy();
       lenisRef.current = null;
     };
-  }, [smoothWheelEnabled, isMobileLayout, isVipModalOpen, reducedMotion]);
+  }, [smoothWheelEnabled, reducedMotion]);
 
   const handleBecomeActive = useCallback((idx: number) => {
     setActiveIndex((prev) => (prev === idx ? prev : idx));
@@ -287,8 +247,15 @@ export default function App() {
   const [isPastShowcase, setIsPastShowcase] = useState<boolean>(false);
   const [isOverLightEditorial, setIsOverLightEditorial] = useState<boolean>(false);
   const [isOutsideVideoHeroes, setIsOutsideVideoHeroes] = useState<boolean>(false);
+  const surfaceRef = useRef({
+    pastShowcase: false,
+    editorialActive: false,
+    overLightEditorial: false,
+    outsideVideoHeroes: false,
+  });
 
   // Detect when the light #F8F8F6 editorial block enters & crosses under the fixed header
+  // Updates React state ONLY when a discrete threshold boolean actually flips.
   useEffect(() => {
     const el = editorialRef.current;
     if (!el) return;
@@ -296,12 +263,28 @@ export default function App() {
     const headerBandY = 52;
     const syncFromRect = (rect: DOMRectReadOnly) => {
       const vh = window.innerHeight || 844;
-      setIsPastShowcase(rect.top <= 84);
-      setIsEditorialActive(rect.top <= 84 && rect.bottom > 160);
-      setIsOverLightEditorial(rect.top <= headerBandY && rect.bottom > headerBandY);
-      // Hide hero-video ProgressRail smoothly as soon as the editorial sheet rises across the screen
-      // and keep it hidden across ALL of EditorialSections, Contacto, and Footer.
-      setIsOutsideVideoHeroes(rect.top <= vh * 0.72);
+      const nextPast = rect.top <= 84;
+      const nextEdActive = rect.top <= 84 && rect.bottom > 160;
+      const nextLight = rect.top <= headerBandY && rect.bottom > headerBandY;
+      const nextOutside = rect.top <= vh * 0.72;
+      const prev = surfaceRef.current;
+
+      if (prev.pastShowcase !== nextPast) {
+        prev.pastShowcase = nextPast;
+        setIsPastShowcase(nextPast);
+      }
+      if (prev.editorialActive !== nextEdActive) {
+        prev.editorialActive = nextEdActive;
+        setIsEditorialActive(nextEdActive);
+      }
+      if (prev.overLightEditorial !== nextLight) {
+        prev.overLightEditorial = nextLight;
+        setIsOverLightEditorial(nextLight);
+      }
+      if (prev.outsideVideoHeroes !== nextOutside) {
+        prev.outsideVideoHeroes = nextOutside;
+        setIsOutsideVideoHeroes(nextOutside);
+      }
     };
 
     let pendingRaf = 0;

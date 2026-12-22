@@ -55,13 +55,9 @@ export function ProgressRail({
     };
 
     window.addEventListener('scroll', onScrollActivity, { passive: true });
-    window.addEventListener('wheel', onScrollActivity, { passive: true });
-    window.addEventListener('touchmove', onScrollActivity, { passive: true });
 
     return () => {
       window.removeEventListener('scroll', onScrollActivity);
-      window.removeEventListener('wheel', onScrollActivity);
-      window.removeEventListener('touchmove', onScrollActivity);
       if (hideTimerRef.current !== null) {
         window.clearTimeout(hideTimerRef.current);
       }

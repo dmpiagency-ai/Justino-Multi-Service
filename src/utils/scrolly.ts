@@ -398,6 +398,43 @@ export function stepResponsiveScrollProgress(
   return clampProgress(safeCurrent + diff * alpha);
 }
 
+export interface DirectShowcaseProgress {
+  storyProgress: number;
+  curtainProgress: number;
+}
+
+/**
+ * Maps live native `window.scrollY` directly against cached showcase track geometry
+ * into exact `[0..1]` story and exit-curtain progress with zero extra rAF latency or layout reads.
+ */
+export function computeDirectShowcaseProgress(
+  scrollY: number,
+  trackTop: number,
+  storyDistance: number,
+  curtainDistance: number
+): DirectShowcaseProgress {
+  const safeScrollY = Number.isFinite(scrollY) ? scrollY : 0;
+  const safeTop = Number.isFinite(trackTop) ? trackTop : 0;
+  const safeStory = Math.max(1, Number.isFinite(storyDistance) ? storyDistance : 1);
+  const safeCurtain = Math.max(1, Number.isFinite(curtainDistance) ? curtainDistance : 1);
+
+  const relY = safeScrollY - safeTop;
+  if (relY <= 0) {
+    return { storyProgress: 0, curtainProgress: 0 };
+  }
+  if (relY < safeStory) {
+    return {
+      storyProgress: clampProgress(relY / safeStory),
+      curtainProgress: 0,
+    };
+  }
+  return {
+    storyProgress: 1,
+    curtainProgress: clampProgress((relY - safeStory) / safeCurtain),
+  };
+}
+
+
 /**
  * Maps a single continuous global scroll progress [0..1] across N chapters into
  * deep optical match-cut transitions where outgoing animations stay in motion while

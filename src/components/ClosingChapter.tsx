@@ -67,77 +67,92 @@ export function ClosingChapter({
     const section = sectionRef.current;
     if (!section) return;
 
-    const trigger = ScrollTrigger.create({
-      trigger: section,
-      start: 'top 55%',
-      end: 'bottom bottom',
-      onEnter: () => onBecomeActiveRef.current(5),
-      onEnterBack: () => onBecomeActiveRef.current(5),
-      onLeaveBack: () => onBecomeActiveRef.current(4),
-    });
+    const isCoarseOrMobile =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 1024 ||
+        window.matchMedia?.('(pointer: coarse)').matches ||
+        window.matchMedia?.('(hover: none)').matches);
 
-    const ctx = enableReveals
-      ? gsap.context(() => {
-          if (stageRef.current) {
-            gsap.fromTo(
-              stageRef.current,
-              { opacity: 0.4, y: 28 },
-              {
-                opacity: 1,
-                y: 0,
-                ease: 'none',
-                force3D: true,
-                scrollTrigger: {
-                  trigger: section,
-                  start: 'top 94%',
-                  end: 'top 42%',
-                  scrub: 0.4,
-                },
-              }
-            );
+    // Lightweight IntersectionObserver tracks Chapter 06 active state with zero ScrollTrigger overhead
+    let activeIo: IntersectionObserver | null = null;
+    if (typeof IntersectionObserver !== 'undefined') {
+      activeIo = new IntersectionObserver(
+        ([entry]) => {
+          if (entry?.isIntersecting) {
+            onBecomeActiveRef.current(5);
+          } else if (entry && entry.boundingClientRect.top > window.innerHeight * 0.45) {
+            onBecomeActiveRef.current(4);
           }
+        },
+        { rootMargin: '-45% 0px -10% 0px', threshold: 0 }
+      );
+      activeIo.observe(section);
+    }
 
-          if (footerWordmarkRef.current && wordmarkLine1Ref.current) {
-            gsap.fromTo(
-              wordmarkLine1Ref.current,
-              { xPercent: -3.2, yPercent: 18, opacity: 0.42 },
-              {
-                xPercent: 0,
-                yPercent: 0,
-                opacity: 1,
-                ease: 'none',
-                force3D: true,
-                scrollTrigger: {
-                  trigger: footerWordmarkRef.current,
-                  start: 'top 98%',
-                  end: 'bottom bottom',
-                  scrub: 0.45,
-                },
-              }
-            );
-          }
+    // Desktop fine-pointer keeps scrubbed parallax; mobile/touch skips GSAP scrub loops for silky 1:1 native scroll
+    const ctx =
+      enableReveals && !isCoarseOrMobile
+        ? gsap.context(() => {
+            if (stageRef.current) {
+              gsap.fromTo(
+                stageRef.current,
+                { opacity: 0.4, y: 28 },
+                {
+                  opacity: 1,
+                  y: 0,
+                  ease: 'none',
+                  force3D: true,
+                  scrollTrigger: {
+                    trigger: section,
+                    start: 'top 94%',
+                    end: 'top 42%',
+                    scrub: 0.4,
+                  },
+                }
+              );
+            }
 
-          if (footerWordmarkRef.current && wordmarkLine2Ref.current) {
-            gsap.fromTo(
-              wordmarkLine2Ref.current,
-              { xPercent: 3.4, yPercent: 26, opacity: 0.34 },
-              {
-                xPercent: 0,
-                yPercent: 0,
-                opacity: 1,
-                ease: 'none',
-                force3D: true,
-                scrollTrigger: {
-                  trigger: footerWordmarkRef.current,
-                  start: 'top 98%',
-                  end: 'bottom bottom',
-                  scrub: 0.45,
-                },
-              }
-            );
-          }
-        }, section)
-      : null;
+            if (footerWordmarkRef.current && wordmarkLine1Ref.current) {
+              gsap.fromTo(
+                wordmarkLine1Ref.current,
+                { xPercent: -3.2, yPercent: 18, opacity: 0.42 },
+                {
+                  xPercent: 0,
+                  yPercent: 0,
+                  opacity: 1,
+                  ease: 'none',
+                  force3D: true,
+                  scrollTrigger: {
+                    trigger: footerWordmarkRef.current,
+                    start: 'top 98%',
+                    end: 'bottom bottom',
+                    scrub: 0.45,
+                  },
+                }
+              );
+            }
+
+            if (footerWordmarkRef.current && wordmarkLine2Ref.current) {
+              gsap.fromTo(
+                wordmarkLine2Ref.current,
+                { xPercent: 3.4, yPercent: 26, opacity: 0.34 },
+                {
+                  xPercent: 0,
+                  yPercent: 0,
+                  opacity: 1,
+                  ease: 'none',
+                  force3D: true,
+                  scrollTrigger: {
+                    trigger: footerWordmarkRef.current,
+                    start: 'top 98%',
+                    end: 'bottom bottom',
+                    scrub: 0.45,
+                  },
+                }
+              );
+            }
+          }, section)
+        : null;
 
     let wordmarkIo: IntersectionObserver | null = null;
     if (typeof IntersectionObserver !== 'undefined' && footerWordmarkRef.current) {
@@ -152,7 +167,7 @@ export function ClosingChapter({
     }
 
     return () => {
-      trigger.kill();
+      activeIo?.disconnect();
       ctx?.revert();
       wordmarkIo?.disconnect();
     };

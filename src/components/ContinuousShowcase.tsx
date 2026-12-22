@@ -1,6 +1,4 @@
 import { useEffect, useRef, useState } from 'react';
-import gsap from 'gsap';
-import { ScrollTrigger } from 'gsap/ScrollTrigger';
 import { ArrowDown, ArrowUpRight } from 'lucide-react';
 import {
   MEDIA_CHAPTERS,
@@ -13,6 +11,7 @@ import {
   computeChapterTextKinematics,
   computeContinuousStoryFrame,
   computeCoverDrawRect,
+  computeDirectShowcaseProgress,
   computeMobilePortraitDrawRect,
   computeShowcaseExitCurtainState,
   formatFrameUrl,
@@ -42,8 +41,6 @@ import {
   resolveHeroEnhancerParams,
   type WebGLHeroEnhancer,
 } from '../utils/heroEnhancer';
-
-gsap.registerPlugin(ScrollTrigger);
 
 interface ChapterManifest {
   id: string;
@@ -154,7 +151,16 @@ function loadImageElement(url: string): Promise<HTMLImageElement | null> {
     if (/^https?:\/\//i.test(url)) {
       img.crossOrigin = 'anonymous';
     }
-    img.onload = () => resolve(img);
+    img.onload = () => {
+      if (typeof img.decode === 'function') {
+        img.decode().then(
+          () => resolve(img),
+          () => resolve(img)
+        );
+      } else {
+        resolve(img);
+      }
+    };
     img.onerror = () => resolve(null);
     img.src = url;
   });
@@ -433,6 +439,50 @@ function computeMatchCutVectors(
   };
 }
 
+interface CachedPerimeterVignette {
+  key: string;
+  edgeW: number;
+  edgeH: number;
+  leftV: CanvasGradient;
+  rightV: CanvasGradient;
+  topV: CanvasGradient;
+  botV: CanvasGradient;
+}
+const perimeterVignetteCache = new WeakMap<CanvasRenderingContext2D, CachedPerimeterVignette>();
+
+function getPerimeterVignette(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  edgeAlphaQ: string
+): CachedPerimeterVignette {
+  const key = `${w}x${h}:${edgeAlphaQ}`;
+  const existing = perimeterVignetteCache.get(ctx);
+  if (existing && existing.key === key) return existing;
+
+  const edgeW = Math.round(w * 0.16);
+  const leftV = ctx.createLinearGradient(0, 0, edgeW, 0);
+  leftV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  leftV.addColorStop(1, 'rgba(13, 14, 16, 0)');
+
+  const rightV = ctx.createLinearGradient(w - edgeW, 0, w, 0);
+  rightV.addColorStop(0, 'rgba(13, 14, 16, 0)');
+  rightV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+
+  const edgeH = Math.round(h * 0.14);
+  const topV = ctx.createLinearGradient(0, 0, 0, edgeH);
+  topV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+  topV.addColorStop(1, 'rgba(13, 14, 16, 0)');
+
+  const botV = ctx.createLinearGradient(0, h - edgeH, 0, h);
+  botV.addColorStop(0, 'rgba(13, 14, 16, 0)');
+  botV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlphaQ})`);
+
+  const next: CachedPerimeterVignette = { key, edgeW, edgeH, leftV, rightV, topV, botV };
+  perimeterVignetteCache.set(ctx, next);
+  return next;
+}
+
 /**
  * Renders signature optical atmosphere per transition:
  * - `orbital-lens-blend`: concentric sweeping lens ring + radial portal flare
@@ -517,33 +567,17 @@ function drawMatchCutAtmosphere(
     ctx.fillRect(0, 0, w, h);
   }
 
-  // Soft perimeter depth vignette ensuring any receding, rotated, or drifting frame melts into #0D0E10
-  const edgeAlpha = (peak * 0.72).toFixed(3);
-  const edgeW = Math.round(w * 0.16);
-  const leftV = ctx.createLinearGradient(0, 0, edgeW, 0);
-  leftV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlpha})`);
-  leftV.addColorStop(1, 'rgba(13, 14, 16, 0)');
-  ctx.fillStyle = leftV;
-  ctx.fillRect(0, 0, edgeW, h);
-
-  const rightV = ctx.createLinearGradient(w - edgeW, 0, w, 0);
-  rightV.addColorStop(0, 'rgba(13, 14, 16, 0)');
-  rightV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlpha})`);
-  ctx.fillStyle = rightV;
-  ctx.fillRect(w - edgeW, 0, edgeW, h);
-
-  const edgeH = Math.round(h * 0.14);
-  const topV = ctx.createLinearGradient(0, 0, 0, edgeH);
-  topV.addColorStop(0, `rgba(13, 14, 16, ${edgeAlpha})`);
-  topV.addColorStop(1, 'rgba(13, 14, 16, 0)');
-  ctx.fillStyle = topV;
-  ctx.fillRect(0, 0, w, edgeH);
-
-  const botV = ctx.createLinearGradient(0, h - edgeH, 0, h);
-  botV.addColorStop(0, 'rgba(13, 14, 16, 0)');
-  botV.addColorStop(1, `rgba(13, 14, 16, ${edgeAlpha})`);
-  ctx.fillStyle = botV;
-  ctx.fillRect(0, h - edgeH, w, edgeH);
+  // Quantized cached perimeter depth vignette (avoids 4 gradient allocations per transition frame)
+  const edgeAlphaQ = (Math.round(peak * 24) / 24 * 0.72).toFixed(2);
+  const v = getPerimeterVignette(ctx, w, h, edgeAlphaQ);
+  ctx.fillStyle = v.leftV;
+  ctx.fillRect(0, 0, v.edgeW, h);
+  ctx.fillStyle = v.rightV;
+  ctx.fillRect(w - v.edgeW, 0, v.edgeW, h);
+  ctx.fillStyle = v.topV;
+  ctx.fillRect(0, 0, w, v.edgeH);
+  ctx.fillStyle = v.botV;
+  ctx.fillRect(0, h - v.edgeH, w, v.edgeH);
 
   ctx.restore();
 }
@@ -626,6 +660,11 @@ export function ContinuousShowcase({
     lastProgressBar: -1,
     hiddenDesktopChapters: [false, true, true, true, true] as boolean[],
     hiddenMobileChapters: [false, true, true, true, true] as boolean[],
+  });
+  const trackMetricsRef = useRef({
+    trackTop: 0,
+    storyDistance: 1,
+    curtainDistance: 1,
   });
   const progressRailElRef = useRef<HTMLElement | null>(null);
 
@@ -886,18 +925,27 @@ export function ContinuousShowcase({
         animRef.current.forceCanvasDraw = true;
         wakeLoopRef.current();
 
-        // Pass-1 keyframes rush through quickly so 0..100% scrubbing is ready in ~200ms;
-        // Pass-2 in-between frames yield dynamically whenever the user's thumb is actively dragging
-        // so even weak phones sustain a locked 60fps during background streaming.
-        const isDraggingNow = getScrollInputState().isTouchDragging;
-        if (isDraggingNow) {
-          await yieldForTouchResponsiveness(currentBudget.tier === 'lite' ? 28 : 16);
-        } else if (offset >= pass1KeyframeCount) {
-          if (currentBudget.tier === 'lite') {
-            await yieldForTouchResponsiveness(6);
-          } else if (currentBudget.isMobileViewport) {
-            await yieldForTouchResponsiveness(4);
+        // Pass-1 keyframes rush through so 0..100% scrubbing works immediately;
+        // Pass-2 in-between frames pause completely while the user's thumb is actively dragging
+        // or while the showcase is off-screen so scrolling never fights background decoding.
+        if (offset >= pass1KeyframeCount) {
+          let waitLoops = 0;
+          while (
+            !isStale() &&
+            waitLoops < 40 &&
+            (getScrollInputState().isTouchDragging || !isVisibleRef.current)
+          ) {
+            await yieldForTouchResponsiveness(90);
+            waitLoops += 1;
           }
+          if (isStale()) return;
+          if (currentBudget.tier === 'lite') {
+            await yieldForTouchResponsiveness(12);
+          } else if (currentBudget.isMobileViewport) {
+            await yieldForTouchResponsiveness(6);
+          }
+        } else if (getScrollInputState().isTouchDragging) {
+          await yieldForTouchResponsiveness(20);
         }
       }
 
@@ -939,90 +987,74 @@ export function ContinuousShowcase({
     budget.tier,
   ]);
 
-  // 3. Coupled GSAP ScrollTriggers:
-  //    - Story trigger maps Chapters 01–05 [0..1] right up to the moment #presenca enters the viewport
-  //    - Curtain trigger maps the final 100svh overlap [0..1] as the white #F8F8F6 sheet rises over pinned Casas
+  // 3. Zero-latency direct native scroll tracking (zero GSAP ScrollTrigger overhead or double-rAF desync):
+  //    Caches track geometry once & on genuine orientation/width resizes (ignoring mobile URL-bar jitter),
+  //    then maps window.scrollY directly into [0..1] story and rising-curtain progress on passive scroll.
   useEffect(() => {
     const track = trackRef.current;
     if (!track) return;
 
-    const getStoryScrollDistance = () => {
-      const stageH = stageRef.current?.offsetHeight || window.innerHeight;
-      return Math.max(1, track.offsetHeight - stageH * 2);
+    const measureTrack = () => {
+      const stageH = stageRef.current?.offsetHeight || window.innerHeight || 1;
+      const trackTop = track.offsetTop;
+      const storyDistance = Math.max(1, track.offsetHeight - stageH * 2);
+      const curtainDistance = Math.max(1, stageH);
+      trackMetricsRef.current = { trackTop, storyDistance, curtainDistance };
     };
 
-    const storyTrigger = ScrollTrigger.create({
-      trigger: track,
-      start: 'top top',
-      end: () => `+=${getStoryScrollDistance()}`,
-      invalidateOnRefresh: true,
-      scrub: false,
-      onUpdate: (self) => {
-        const p = clampProgress(self.progress);
-        animRef.current.targetProgress = p;
-        if (p < 0.999) {
-          animRef.current.targetCurtainProgress = 0;
-        }
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onEnterBack: () => {
-        animRef.current.targetCurtainProgress = 0;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onLeave: () => {
-        animRef.current.targetProgress = 1;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onLeaveBack: () => {
-        animRef.current.targetProgress = 0;
-        animRef.current.targetCurtainProgress = 0;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-    });
+    const syncFromScroll = (snapImmediate = false) => {
+      const { trackTop, storyDistance, curtainDistance } = trackMetricsRef.current;
+      const { storyProgress, curtainProgress } = computeDirectShowcaseProgress(
+        window.scrollY,
+        trackTop,
+        storyDistance,
+        curtainDistance
+      );
+      const a = animRef.current;
+      a.targetProgress = storyProgress;
+      a.targetCurtainProgress = curtainProgress;
+      if (snapImmediate) {
+        a.currentProgress = storyProgress;
+        a.currentCurtainProgress = curtainProgress;
+      }
+      a.needsDraw = true;
+      wakeLoopRef.current();
+    };
 
-    const curtainTrigger = ScrollTrigger.create({
-      trigger: track,
-      start: () => `top+=${getStoryScrollDistance()} top`,
-      end: 'bottom bottom',
-      invalidateOnRefresh: true,
-      scrub: false,
-      onUpdate: (self) => {
-        const cp = clampProgress(self.progress);
-        animRef.current.targetProgress = 1;
-        animRef.current.targetCurtainProgress = cp;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onEnter: () => {
-        animRef.current.targetProgress = 1;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onEnterBack: () => {
-        animRef.current.targetProgress = 1;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onLeave: () => {
-        animRef.current.targetProgress = 1;
-        animRef.current.targetCurtainProgress = 1;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-      onLeaveBack: () => {
-        animRef.current.targetCurtainProgress = 0;
-        animRef.current.needsDraw = true;
-        wakeLoopRef.current();
-      },
-    });
+    measureTrack();
+    syncFromScroll(true);
+
+    let lastW = window.innerWidth;
+    let lastH = window.innerHeight;
+    let resizeTimer = 0;
+    const onResize = () => {
+      window.clearTimeout(resizeTimer);
+      resizeTimer = window.setTimeout(() => {
+        const w = window.innerWidth;
+        const h = window.innerHeight;
+        // Ignore mobile URL-bar show/hide height jitter
+        if (w === lastW && Math.abs(h - lastH) < 160) return;
+        lastW = w;
+        lastH = h;
+        measureTrack();
+        syncFromScroll(false);
+      }, 150);
+    };
+
+    const onScroll = () => {
+      if (!isVisibleRef.current && window.scrollY > trackMetricsRef.current.trackTop + trackMetricsRef.current.storyDistance + trackMetricsRef.current.curtainDistance + 240) {
+        return;
+      }
+      syncFromScroll(false);
+    };
+
+    window.addEventListener('scroll', onScroll, { passive: true });
+    window.addEventListener('resize', onResize, { passive: true });
 
     return () => {
-      storyTrigger.kill();
-      curtainTrigger.kill();
+      window.clearTimeout(resizeTimer);
+      window.removeEventListener('scroll', onScroll);
+      window.removeEventListener('resize', onResize);
     };
   }, []);
 
@@ -1088,7 +1120,8 @@ export function ContinuousShowcase({
         }
       }
       canvas.style.visibility = useGl ? 'hidden' : 'visible';
-      setEnhancerMode(useGl ? 'webgl-cas' : '2d-native');
+      const nextMode = useGl ? 'webgl-cas' : '2d-native';
+      setEnhancerMode((prev) => (prev === nextMode ? prev : nextMode));
     };
 
     if (glCanvas && budgetRef.current.enableHeroEnhancer) {
@@ -1564,6 +1597,9 @@ export function ContinuousShowcase({
       const cP = a.currentCurtainProgress;
       const isViewportMobile = logicalW < 1024;
       const curtainExit = computeShowcaseExitCurtainState(cP, reducedMotion, isViewportMobile);
+      // On mobile/touch, draw strictly single integer frames (zero double-blit, zero redundant sub-frame redraws)
+      const allowBlendNow =
+        dynamicBlend && !isViewportMobile && getScrollInputState().modality !== 'touch';
 
       let canvasSignature = '';
       if (trans) {
@@ -1572,24 +1608,25 @@ export function ContinuousShowcase({
         const fromPicked = pickBlendedFrames(
           fromRt,
           story.chapters[trans.fromIndex].localProgress,
-          dynamicBlend,
+          allowBlendNow,
           a.motionMix
         );
         const toPicked = pickBlendedFrames(
           toRt,
           story.chapters[trans.toIndex].localProgress,
-          dynamicBlend,
+          allowBlendNow,
           a.motionMix
         );
-        canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * 320)}|${trans.fromIndex}:${blendSignature(fromPicked)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPicked)}:${toRt.decodeRevision}@${parallaxSig}`;
+        const transQuant = isViewportMobile ? 120 : 320;
+        canvasSignature = `MC:${trans.kind}:${Math.round(trans.progress * transQuant)}|${trans.fromIndex}:${blendSignature(fromPicked)}:${fromRt.decodeRevision}|${trans.toIndex}:${blendSignature(toPicked)}:${toRt.decodeRevision}@${parallaxSig}`;
       } else {
         const idx = story.activeIndex;
         const rt = runtimesRef.current[idx];
-        const picked = pickBlendedFrames(rt, liveLocalP, dynamicBlend, a.motionMix);
-        const curtainSig = cP > 0.001 ? `:X${Math.round(cP * 200)}` : '';
+        const picked = pickBlendedFrames(rt, liveLocalP, allowBlendNow, a.motionMix);
+        const curtainSig = cP > 0.001 ? `:X${Math.round(cP * (isViewportMobile ? 100 : 200))}` : '';
         const casasSig =
           MEDIA_CHAPTERS[idx]?.id === 'imoveis' && !reducedMotion
-            ? `:C${Math.round(liveLocalP * 180)}`
+            ? `:C${Math.round(liveLocalP * (isViewportMobile ? 90 : 180))}`
             : '';
         canvasSignature = `S:${idx}:${blendSignature(picked)}:${rt.decodeRevision}${casasSig}${curtainSig}@${parallaxSig}`;
       }
@@ -1608,8 +1645,8 @@ export function ContinuousShowcase({
           const toCh = story.chapters[trans.toIndex];
           const fromRt = runtimesRef.current[trans.fromIndex];
           const toRt = runtimesRef.current[trans.toIndex];
-          const fromPicked = pickBlendedFrames(fromRt, fromCh.localProgress, dynamicBlend, a.motionMix);
-          const toPicked = pickBlendedFrames(toRt, toCh.localProgress, dynamicBlend, a.motionMix);
+          const fromPicked = pickBlendedFrames(fromRt, fromCh.localProgress, allowBlendNow, a.motionMix);
+          const toPicked = pickBlendedFrames(toRt, toCh.localProgress, allowBlendNow, a.motionMix);
 
           const vec = computeMatchCutVectors(
             trans.kind,
@@ -1695,7 +1732,7 @@ export function ContinuousShowcase({
           const idx = story.activeIndex;
           const ch = story.chapters[idx];
           const rt = runtimesRef.current[idx];
-          const picked = pickBlendedFrames(rt, liveLocalP, dynamicBlend, a.motionMix);
+          const picked = pickBlendedFrames(rt, liveLocalP, allowBlendNow, a.motionMix);
           if (picked.source) {
             const isLastChapter = idx === MEDIA_CHAPTERS.length - 1;
             const exitScale = isLastChapter ? curtainExit.mediaScale : 1;
@@ -1908,50 +1945,60 @@ export function ContinuousShowcase({
       const dtSec = Math.max(0.004, Math.min(0.05, rawDeltaMs / 1000));
       const isMobile = logicalW < 1024;
       const input = getScrollInputState();
-      const isMobileMouseWheel = isMobile && input.modality === 'mouse-wheel';
+      const useDirectNativeTouch = isMobile || input.modality === 'touch' || reducedMotion;
+
+      // Always sample exact native window.scrollY at paint time (0-frame lag vs sticky stage & rising white sheet)
+      const { trackTop, storyDistance, curtainDistance } = trackMetricsRef.current;
+      const liveScroll = computeDirectShowcaseProgress(
+        window.scrollY,
+        trackTop,
+        storyDistance,
+        curtainDistance
+      );
+      a.targetProgress = liveScroll.storyProgress;
+      a.targetCurtainProgress = liveScroll.curtainProgress;
+
       const profile = getScrollPhysicsProfile(input.modality, {
         hasLenis: hasSmoothWheelRef.current && input.modality === 'mouse-wheel',
         reducedMotion,
         isTouchDragging: input.isTouchDragging,
       });
 
-      const nextP = stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
-        dtSec,
-        responsiveness: profile.storyResponsiveness,
-        epsilon: profile.epsilon,
-        reducedMotion,
-      });
-      const nextCP = stepResponsiveScrollProgress(
-        a.currentCurtainProgress,
-        a.targetCurtainProgress,
-        {
-          dtSec,
-          responsiveness: profile.curtainResponsiveness,
-          epsilon: profile.epsilon,
-          reducedMotion,
-        }
-      );
+      // On touch/mobile: 1:1 locked to native OS 120Hz scroll momentum (zero rubbery lag or desync).
+      // On desktop mouse-wheel/trackpad: smooth responsive damping.
+      const nextP = useDirectNativeTouch
+        ? a.targetProgress
+        : stepResponsiveScrollProgress(a.currentProgress, a.targetProgress, {
+            dtSec,
+            responsiveness: profile.storyResponsiveness,
+            epsilon: profile.epsilon,
+            reducedMotion,
+          });
+      const nextCP = useDirectNativeTouch
+        ? a.targetCurtainProgress
+        : stepResponsiveScrollProgress(a.currentCurtainProgress, a.targetCurtainProgress, {
+            dtSec,
+            responsiveness: profile.curtainResponsiveness,
+            epsilon: profile.epsilon,
+            reducedMotion,
+          });
 
       const allowParallax = profile.allowPointerParallax && !isMobile && !reducedMotion;
       const targetMx = allowParallax ? a.mouseX : 0;
       const targetMy = allowParallax ? a.mouseY : 0;
       const pointerAlpha = reducedMotion ? 1 : 1 - Math.exp(-8.5 * dtSec);
-      const nextMx = lerpProgress(a.smoothMouseX, targetMx, pointerAlpha, 0.002);
-      const nextMy = lerpProgress(a.smoothMouseY, targetMy, pointerAlpha, 0.002);
+      const nextMx = allowParallax ? lerpProgress(a.smoothMouseX, targetMx, pointerAlpha, 0.002) : 0;
+      const nextMy = allowParallax ? lerpProgress(a.smoothMouseY, targetMy, pointerAlpha, 0.002) : 0;
 
-      // Velocity-modulated sub-frame blend: ramps up during slow-to-medium tactile scrubbing
-      // (turning 15fps sequences into continuous 60/120fps motion), skips extra blit on rapid
-      // multi-frame flicks (>0.42 global progress/sec), and settles smoothly to 0 at rest
-      // so every resting studio product photo is 100% single-frame sharp with zero ghosting.
-      const progressSpeed = Math.abs(nextP - a.currentProgress) / dtSec;
-      const minBlendSpeed = isMobileMouseWheel ? 0.0035 : 0.0055;
-      const maxBlendSpeed = isMobileMouseWheel ? 0.52 : 0.42;
-      const targetMotionMix =
-        dynamicBlend && !reducedMotion && progressSpeed > minBlendSpeed && progressSpeed < maxBlendSpeed
-          ? 1
-          : 0;
-      const mixAlpha = 1 - Math.exp(-(targetMotionMix > a.motionMix ? 22 : 16) * dtSec);
-      const nextMotionMix = lerpProgress(a.motionMix, targetMotionMix, mixAlpha, 0.02);
+      // Desktop-only velocity-modulated sub-frame blend (disabled on mobile/touch for single-blit speed)
+      let targetMotionMix = 0;
+      let nextMotionMix = 0;
+      if (!useDirectNativeTouch && dynamicBlend) {
+        const progressSpeed = Math.abs(nextP - a.currentProgress) / dtSec;
+        targetMotionMix = progressSpeed > 0.0055 && progressSpeed < 0.42 ? 1 : 0;
+        const mixAlpha = 1 - Math.exp(-(targetMotionMix > a.motionMix ? 22 : 16) * dtSec);
+        nextMotionMix = lerpProgress(a.motionMix, targetMotionMix, mixAlpha, 0.02);
+      }
 
       const changed =
         nextP !== a.currentProgress ||
@@ -1971,17 +2018,15 @@ export function ContinuousShowcase({
         renderFrame();
 
         const activeWatchdog = isMobile ? watchdog : desktopWatchdog;
-        if (lastTickTime > 0 && (casActive || dynamicBlend || dynamicDprCeiling > 1)) {
+        if (lastTickTime > 0 && (casActive || (!useDirectNativeTouch && dynamicBlend) || dynamicDprCeiling > 1)) {
           if (activeWatchdog.recordFrameDelta(rawDeltaMs)) {
-            // Graceful 3-stage step-down on both phones and integrated-GPU monitors:
-            // CAS sharpening -> sub-frame crossfade -> backing-store DPR
             if (casActive) {
               casDowngraded = true;
               enhancer?.dispose();
               enhancer = null;
               syncPresentationLayer(false);
               activeWatchdog.reset();
-            } else if (dynamicBlend) {
+            } else if (!useDirectNativeTouch && dynamicBlend) {
               dynamicBlend = false;
               a.motionMix = 0;
               a.forceCanvasDraw = true;
@@ -2000,11 +2045,13 @@ export function ContinuousShowcase({
 
       const settleEps = Math.max(0.00018, profile.epsilon);
       const stillSettling =
-        Math.abs(a.targetProgress - a.currentProgress) > settleEps ||
-        Math.abs(a.targetCurtainProgress - a.currentCurtainProgress) > settleEps ||
-        Math.abs(targetMx - a.smoothMouseX) > 0.002 ||
-        Math.abs(targetMy - a.smoothMouseY) > 0.002 ||
-        Math.abs(targetMotionMix - a.motionMix) > 0.02 ||
+        (!useDirectNativeTouch &&
+          (Math.abs(a.targetProgress - a.currentProgress) > settleEps ||
+            Math.abs(a.targetCurtainProgress - a.currentCurtainProgress) > settleEps ||
+            Math.abs(targetMotionMix - a.motionMix) > 0.02)) ||
+        (allowParallax &&
+          (Math.abs(targetMx - a.smoothMouseX) > 0.002 ||
+            Math.abs(targetMy - a.smoothMouseY) > 0.002)) ||
         a.needsDraw;
 
       if (stillSettling) {
@@ -2059,7 +2106,7 @@ export function ContinuousShowcase({
       data-media-mode={activeMediaMode}
       data-device-tier={budget.tier}
       data-hero-enhancer={enhancerMode}
-      className="relative w-full bg-canvas-dark h-[880svh] lg:h-[940svh]"
+      className="relative w-full bg-canvas-dark h-[640svh] lg:h-[940svh]"
     >
       {/* Seamless Scroll Anchor Markers for #smartphones .. #imoveis (mapped across story track, excluding +100svh curtain handoff) */}
       {MEDIA_CHAPTERS.map((chapter, idx) => {

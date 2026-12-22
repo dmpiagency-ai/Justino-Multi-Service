@@ -102,18 +102,18 @@ export function EditorialSections({
   const timelineRef = useRef<HTMLOListElement | null>(null);
   const timelineFillRef = useRef<HTMLDivElement | null>(null);
   const dotRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const stepLabelRefs = useRef<Array<HTMLSpanElement | null>>([]);
+  const lastReachedMaskRef = useRef<number>(-1);
+  const lastScaleYRef = useRef<number>(-1);
 
   const [openFaqIdx, setOpenFaqIdx] = useState<number | null>(0);
   const [timelineMetrics, setTimelineMetrics] = useState<{
     top: number;
     height: number;
-    thresholds: number[];
   }>({
     top: 9,
     height: 0,
-    thresholds: [0, 0.5, 1],
   });
-  const [timelineProgress, setTimelineProgress] = useState<number>(0);
 
   const handleSelectCategory = useCallback(
     (chapterId: ChapterId) => {
@@ -172,6 +172,7 @@ export function EditorialSections({
 
     let latestTop = 9;
     let latestHeight = 0;
+    let latestThresholds = [0, 0.5, 1];
 
     const getOffsetTopInList = (el: HTMLElement, ancestor: HTMLElement): number => {
       let top = 0;
@@ -183,20 +184,59 @@ export function EditorialSections({
       return top;
     };
 
+    const applyTimelineVisuals = (clamped: number) => {
+      if (timelineFillRef.current && Math.abs(clamped - lastScaleYRef.current) > 0.001) {
+        lastScaleYRef.current = clamped;
+        timelineFillRef.current.style.transform = `scaleY(${clamped.toFixed(4)})`;
+      }
+
+      // Update dot and index reached styling directly in DOM only when a discrete threshold flips (0 React re-renders)
+      let mask = 0;
+      for (let i = 0; i < latestThresholds.length; i++) {
+        const threshold = latestThresholds[i] ?? i / 2;
+        if (i === 0 || clamped >= threshold - 0.04) {
+          mask |= 1 << i;
+        }
+      }
+      if (mask === lastReachedMaskRef.current) return;
+      lastReachedMaskRef.current = mask;
+
+      for (let i = 0; i < latestThresholds.length; i++) {
+        const isReached = (mask & (1 << i)) !== 0;
+        const dot = dotRefs.current[i];
+        if (dot) {
+          dot.dataset.reached = isReached ? 'true' : 'false';
+          dot.classList.toggle('bg-[#0D0E10]', isReached);
+          dot.classList.toggle('border', isReached);
+          dot.classList.toggle('border-[#0D0E10]', isReached);
+          dot.classList.toggle('bg-[#F8F8F6]', !isReached);
+          dot.classList.toggle('border-[1.5px]', !isReached);
+          dot.classList.toggle('border-[#0D0E10]/35', !isReached);
+        }
+        const label = stepLabelRefs.current[i];
+        if (label) {
+          label.classList.toggle('font-medium', isReached);
+          label.classList.toggle('text-[#0D0E10]', isReached);
+          label.classList.toggle('font-normal', !isReached);
+          label.classList.toggle('text-[#525660]', !isReached);
+        }
+      }
+    };
+
     const measure = () => {
       const dots = dotRefs.current.filter((d): d is HTMLSpanElement => d !== null);
       if (dots.length < 2) return;
       const centers = dots.map((dot) => getOffsetTopInList(dot, listEl) + dot.offsetHeight * 0.5);
       const top = centers[0];
       const height = Math.max(0, centers[centers.length - 1] - top);
-      const thresholds =
+      latestThresholds =
         height > 0 ? centers.map((c) => Math.max(0, Math.min(1, (c - top) / height))) : [0, 0.5, 1];
       latestTop = top;
       latestHeight = height;
       setTimelineMetrics((prev) =>
         Math.abs(prev.top - top) < 0.5 && Math.abs(prev.height - height) < 0.5
           ? prev
-          : { top, height, thresholds }
+          : { top, height }
       );
     };
 
@@ -205,10 +245,7 @@ export function EditorialSections({
     const syncScrollProgress = () => {
       rafId = 0;
       if (prefersReducedMotion) {
-        if (timelineFillRef.current) {
-          timelineFillRef.current.style.transform = 'scaleY(0)';
-        }
-        setTimelineProgress(0);
+        applyTimelineVisuals(0);
         return;
       }
 
@@ -219,13 +256,7 @@ export function EditorialSections({
       const raw = (triggerY - firstCenter) / latestHeight;
       const clamped = Math.max(0, Math.min(1, raw));
 
-      if (timelineFillRef.current) {
-        timelineFillRef.current.style.transform = `scaleY(${clamped.toFixed(4)})`;
-      }
-      setTimelineProgress((prev) => {
-        if (clamped === 0 || clamped === 1) return prev === clamped ? prev : clamped;
-        return Math.abs(prev - clamped) > 0.005 ? clamped : prev;
-      });
+      applyTimelineVisuals(clamped);
     };
 
     const scheduleSync = () => {
@@ -254,6 +285,8 @@ export function EditorialSections({
     measure();
     syncScrollProgress();
 
+    let lastW = window.innerWidth;
+    let lastH = window.innerHeight;
     const ro =
       typeof ResizeObserver !== 'undefined'
         ? new ResizeObserver(() => {
@@ -264,6 +297,11 @@ export function EditorialSections({
     ro?.observe(listEl);
 
     const handleResize = () => {
+      const w = window.innerWidth;
+      const h = window.innerHeight;
+      if (w === lastW && Math.abs(h - lastH) < 160) return;
+      lastW = w;
+      lastH = h;
       measure();
       if (isTimelineNear) scheduleSync();
     };
@@ -478,7 +516,7 @@ export function EditorialSections({
                     data-testid="timeline-progress-fill"
                     style={{
                       transformOrigin: 'top center',
-                      transform: `scaleY(${timelineProgress.toFixed(4)})`,
+                      transform: 'scaleY(0)',
                     }}
                     className="w-full h-full bg-[#0D0E10] will-change-transform motion-reduce:hidden"
                   />
@@ -487,8 +525,7 @@ export function EditorialSections({
 
               {CLOSING_STEPS.map((step, idx) => {
                 const isLast = idx === CLOSING_STEPS.length - 1;
-                const threshold = timelineMetrics.thresholds[idx] ?? idx / 2;
-                const isReached = idx === 0 || timelineProgress >= threshold - 0.04;
+                const isFirst = idx === 0;
                 return (
                   <li
                     key={step.index}
@@ -504,9 +541,10 @@ export function EditorialSections({
                         ref={(el) => {
                           dotRefs.current[idx] = el;
                         }}
+                        data-reached={isFirst ? 'true' : 'false'}
                         aria-hidden="true"
                         className={`relative z-10 ml-[4px] mt-[3px] h-2.5 w-2.5 rounded-full shrink-0 ring-4 ring-[#F8F8F6] transition-colors duration-300 motion-reduce:transition-none ${
-                          isReached
+                          isFirst
                             ? 'bg-[#0D0E10] border border-[#0D0E10]'
                             : 'bg-[#F8F8F6] border-[1.5px] border-[#0D0E10]/35'
                         }`}
@@ -516,8 +554,11 @@ export function EditorialSections({
                     {/* Right Content Column */}
                     <div>
                       <span
+                        ref={(el) => {
+                          stepLabelRefs.current[idx] = el;
+                        }}
                         className={`block font-editorial-body text-[11.5px] tabular-nums tracking-[0.06em] leading-none transition-colors duration-200 antialiased ${
-                          isReached
+                          isFirst
                             ? 'font-medium text-[#0D0E10]'
                             : 'font-normal text-[#525660]'
                         }`}

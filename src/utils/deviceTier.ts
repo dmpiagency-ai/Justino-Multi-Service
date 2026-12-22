@@ -151,13 +151,13 @@ export function computeAdaptiveBudget(signals: DeviceSignals): AdaptiveRenderBud
       retentionRadius: 1,
       smoothingQuality: isMobileViewport ? 'medium' : 'high',
       lerpFactor: signals.reducedMotion ? 1 : 0.14,
-      useSmoothWheel: !signals.isCoarsePointer && !signals.reducedMotion,
+      useSmoothWheel: !signals.isCoarsePointer && !isTabletOrMobile && !signals.reducedMotion,
       enableEditorialReveals: !signals.reducedMotion,
       // Per-frame 2D->WebGL texture upload is a GPU readback stall on phone GPUs, and 720px
       // frames are already native-sharp at mobile DPR — keep CAS for desktop pointers only.
       enableHeroEnhancer: !isMobileViewport && !signals.isCoarsePointer,
       enableFrameBlend: !signals.reducedMotion,
-      maxDecodeHeight: isMobileViewport ? 1120 : 1280,
+      maxDecodeHeight: isMobileViewport ? 960 : 1280,
     };
   }
 

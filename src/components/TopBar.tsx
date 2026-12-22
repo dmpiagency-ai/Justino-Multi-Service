@@ -56,7 +56,12 @@ export function TopBar({
     const prefersReducedMotion =
       typeof window !== 'undefined' &&
       window.matchMedia?.('(prefers-reduced-motion: reduce)').matches;
-    if (prefersReducedMotion) return;
+    const isCoarseOrMobile =
+      typeof window !== 'undefined' &&
+      (window.innerWidth < 1024 ||
+        window.matchMedia?.('(pointer: coarse)').matches ||
+        window.matchMedia?.('(hover: none)').matches);
+    if (prefersReducedMotion || isCoarseOrMobile) return;
 
     let rafId: number | null = null;
     let lastTime = 0;

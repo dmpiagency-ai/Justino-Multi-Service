@@ -208,16 +208,16 @@
   );
 }
 
-/* Touch / low-power GPUs: drop live backdrop blur over the constantly-redrawing hero canvas
+/* Touch / mobile / low-power GPUs: drop live backdrop blur over the constantly-redrawing hero canvas
    (re-blurring every frame is the #1 mobile compositor cost) and use solid translucent glass. */
-@media (hover: none), (pointer: coarse) {
+@media (hover: none), (pointer: coarse), (max-width: 1023px) {
   .touch-no-blur {
     -webkit-backdrop-filter: none !important;
     backdrop-filter: none !important;
   }
 
   header[data-header-theme="dark"] .glass-pill-dark {
-    background-color: rgba(13, 14, 16, 0.66) !important;
+    background-color: rgba(13, 14, 16, 0.72) !important;
   }
 }
 
