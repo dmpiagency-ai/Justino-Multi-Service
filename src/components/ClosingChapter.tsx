@@ -109,7 +109,7 @@ export function ClosingChapter({
                 stageIo?.disconnect();
               }
             },
-            { rootMargin: '0px 0px 4% 0px', threshold: 0.01 }
+            { rootMargin: '0px 0px 18% 0px', threshold: 0.01 }
           );
           stageIo.observe(stageEl);
         }
@@ -161,7 +161,7 @@ export function ClosingChapter({
       id={CLOSING_CHAPTER.id}
       data-testid="chapter-contacto"
       data-chapter-index={CLOSING_CHAPTER.index}
-      className="relative w-full min-h-0 lg:min-h-[100svh] bg-canvas-dark text-ivory flex flex-col justify-between pt-24 pb-0 md:pt-28 md:pb-0 overflow-x-clip [contain:layout_style_paint]"
+      className="relative z-[25] w-full min-h-0 lg:min-h-[100svh] bg-canvas-dark text-ivory flex flex-col justify-between pt-24 pb-0 md:pt-28 md:pb-0 overflow-x-clip [contain:layout_style_paint]"
     >
       <div
         ref={stageRef}

@@ -236,10 +236,15 @@
   background-color: rgba(13, 14, 16, 0.85);
   border: 1px solid rgba(247, 244, 239, 0.24);
   transition:
-    transform 140ms cubic-bezier(0.16, 1, 0.3, 1),
     border-color 200ms ease,
     background-color 200ms ease,
     color 200ms ease;
+}
+
+/* Prevent WebKit/iOS compositor flicker on scroll-driven hero copy layers */
+.hero-copy-layer {
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
 }
 
 .btn-glass:active {
@@ -710,6 +715,8 @@
 .ed-section .ed-text-in {
   opacity: 0;
   transform: translate3d(0, 12px, 0);
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   transition:
     transform 420ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 360ms ease-out;
@@ -718,6 +725,8 @@
 .ed-section .ed-card-in {
   opacity: 0;
   transform: translate3d(0, 16px, 0) scale(0.985);
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   transition:
     transform 460ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 380ms ease-out,
@@ -748,6 +757,8 @@
 .closing-stage-reveal {
   opacity: 0;
   transform: translate3d(0, 18px, 0);
+  -webkit-backface-visibility: hidden;
+  backface-visibility: hidden;
   transition:
     transform 520ms cubic-bezier(0.22, 1, 0.36, 1),
     opacity 420ms ease-out;

@@ -1001,7 +1001,7 @@ export function ContinuousShowcase({
 
     const measureTrack = () => {
       const stageH = stageRef.current?.offsetHeight || window.innerHeight || 1;
-      const trackTop = track.offsetTop;
+      const trackTop = Math.round(track.getBoundingClientRect().top + window.scrollY);
       const storyDistance = Math.max(1, track.offsetHeight - stageH * 2);
       const curtainDistance = Math.max(1, stageH);
       trackMetricsRef.current = { trackTop, storyDistance, curtainDistance };
@@ -1013,8 +1013,7 @@ export function ContinuousShowcase({
         window.scrollY,
         trackTop,
         storyDistance,
-        curtainDistance,
-        window.innerHeight
+        curtainDistance
       );
       const a = animRef.current;
       a.targetProgress = storyProgress;
@@ -1126,16 +1125,19 @@ export function ContinuousShowcase({
     let enhancer: WebGLHeroEnhancer | null = null;
     let casActive = false;
 
-    const syncPresentationLayer = (useGl: boolean) => {
+    let ensure2dFrameReady: (() => void) | null = null;
+    const syncPresentationLayer = (useGl: boolean, glReady = false) => {
+      if (!useGl && casActive && ensure2dFrameReady) {
+        ensure2dFrameReady();
+      }
       casActive = useGl;
       if (glCanvas) {
-        glCanvas.style.display = useGl ? 'block' : 'none';
+        glCanvas.style.opacity = useGl && glReady ? '1' : '0';
         if (!useGl) {
           glCanvas.width = 1;
           glCanvas.height = 1;
         }
       }
-      canvas.style.visibility = useGl ? 'hidden' : 'visible';
       const nextMode = useGl ? 'webgl-cas' : '2d-native';
       setEnhancerMode((prev) => (prev === nextMode ? prev : nextMode));
     };
@@ -1145,7 +1147,7 @@ export function ContinuousShowcase({
         casDowngraded = true;
         syncPresentationLayer(false);
       });
-      syncPresentationLayer(Boolean(enhancer));
+      syncPresentationLayer(Boolean(enhancer), false);
     } else {
       syncPresentationLayer(false);
     }
@@ -1882,10 +1884,15 @@ export function ContinuousShowcase({
             chapterId: activeChapterId,
           });
           const presented = enhancer.present(canvas, enhancerParams);
-          if (!presented) {
+          if (presented) {
+            if (glCanvas && glCanvas.style.opacity !== '1') {
+              glCanvas.style.opacity = '1';
+            }
+          } else {
             casDowngraded = true;
             enhancer.dispose();
             enhancer = null;
+            casActive = false;
             syncPresentationLayer(false);
           }
         }
@@ -1910,7 +1917,6 @@ export function ContinuousShowcase({
 
           if (!isVisibleNow) {
             writeStyle(dEl, 'opacity', '0');
-            writeStyle(dEl, 'visibility', 'hidden');
             writeStyle(dEl, 'pointerEvents', 'none');
             writeStyle(dEl, 'willChange', 'auto');
             a.hiddenDesktopChapters[i] = true;
@@ -1930,7 +1936,6 @@ export function ContinuousShowcase({
           writeStyle(dEl, 'opacity', '1');
           writeStyle(dEl, 'transform', desktopKin.containerTransform);
           writeStyle(dEl, 'pointerEvents', isInteractive ? 'auto' : 'none');
-          writeStyle(dEl, 'visibility', 'visible');
 
           const dTitle = desktopTitleRefs.current[i];
           if (dTitle) {
@@ -1974,7 +1979,6 @@ export function ContinuousShowcase({
 
           if (!isVisibleNow) {
             writeStyle(mEl, 'opacity', '0');
-            writeStyle(mEl, 'visibility', 'hidden');
             writeStyle(mEl, 'pointerEvents', 'none');
             writeStyle(mEl, 'willChange', 'auto');
             const mCtaHidden = mobileCtaRefs.current[i];
@@ -1996,7 +2000,6 @@ export function ContinuousShowcase({
           writeStyle(mEl, 'opacity', '1');
           writeStyle(mEl, 'transform', mobileKin.containerTransform);
           writeStyle(mEl, 'pointerEvents', isInteractive ? 'auto' : 'none');
-          writeStyle(mEl, 'visibility', 'visible');
 
           const mTitle = mobileTitleRefs.current[i];
           if (mTitle) {
@@ -2051,6 +2054,14 @@ export function ContinuousShowcase({
     let rafId = 0;
     let lastTickTime = 0;
 
+    ensure2dFrameReady = () => {
+      const prevCasActive = casActive;
+      casActive = false;
+      a.forceCanvasDraw = true;
+      renderFrame();
+      casActive = prevCasActive;
+    };
+
     const tick = (now: number) => {
       rafId = 0;
       if (document.hidden || !isVisibleRef.current) {
@@ -2063,14 +2074,13 @@ export function ContinuousShowcase({
       const isMobile = logicalW < 1024;
       const input = getScrollInputState();
 
-      // Sample exact native window.scrollY & live innerHeight at paint time
+      // Sample native window.scrollY against the consistent 100svh track ruler
       const { trackTop, storyDistance, curtainDistance } = trackMetricsRef.current;
       const liveScroll = computeDirectShowcaseProgress(
         window.scrollY,
         trackTop,
         storyDistance,
-        curtainDistance,
-        window.innerHeight
+        curtainDistance
       );
       a.targetProgress = liveScroll.storyProgress;
       a.targetCurtainProgress = liveScroll.curtainProgress;
@@ -2140,8 +2150,10 @@ export function ContinuousShowcase({
           if (activeWatchdog.recordFrameDelta(rawDeltaMs)) {
             if (casActive) {
               casDowngraded = true;
+              ensure2dFrameReady?.();
               enhancer?.dispose();
               enhancer = null;
+              casActive = false;
               syncPresentationLayer(false);
               activeWatchdog.reset();
             } else if (dynamicBlend) {
@@ -2222,7 +2234,7 @@ export function ContinuousShowcase({
       data-media-mode={activeMediaMode}
       data-device-tier={budget.tier}
       data-hero-enhancer={enhancerMode}
-      className="relative w-full bg-canvas-dark h-[640svh] lg:h-[940svh] touch-pan-y"
+      className="relative z-10 w-full bg-canvas-dark h-[640svh] lg:h-[940svh] touch-pan-y"
     >
       {/* Seamless Scroll Anchor Markers for #smartphones .. #imoveis (mapped across story track, excluding +100svh curtain handoff) */}
       {MEDIA_CHAPTERS.map((chapter, idx) => {
@@ -2242,7 +2254,7 @@ export function ContinuousShowcase({
       {/* Single Pinned 100svh Cinema Viewport */}
       <div
         ref={stageRef}
-        className="sticky top-0 w-full h-[100svh] overflow-hidden bg-canvas-dark touch-pan-y"
+        className="sticky top-0 w-full h-[100svh] overflow-clip bg-canvas-dark touch-pan-y"
       >
         {/* Unified 2D Cinema Canvas with 4 Bespoke Geometric Transitions */}
         <canvas
@@ -2256,7 +2268,7 @@ export function ContinuousShowcase({
           ref={glCanvasRef}
           data-testid="hero-cas-canvas"
           aria-hidden="true"
-          style={{ display: 'none' }}
+          style={{ opacity: 0 }}
           className="absolute inset-0 z-0 w-full h-full block pointer-events-none"
         />
 
@@ -2264,7 +2276,7 @@ export function ContinuousShowcase({
         <div
           aria-hidden="true"
           style={{ background: AMBIENT_GLOWS[activeChapter.ambientHue] }}
-          className="pointer-events-none absolute inset-0 z-10 transition-opacity duration-700"
+          className="pointer-events-none absolute inset-0 z-10"
         />
 
         {/* Top Dark Studio Veil (22% viewport height) concealing bright studio ceiling light & protecting Header */}
@@ -2292,10 +2304,9 @@ export function ContinuousShowcase({
                     aria-hidden={!isCurrent}
                     style={{
                       opacity: idx === 0 ? 1 : 0,
-                      visibility: idx === 0 ? 'visible' : 'hidden',
                       pointerEvents: idx === 0 ? 'auto' : 'none',
                     }}
-                    className="absolute inset-x-0 top-1/2 -translate-y-1/2 flex items-center pr-14"
+                    className="hero-copy-layer absolute inset-x-0 top-1/2 -translate-y-1/2 flex items-center pr-14"
                   >
                     <div className="w-[48%] max-w-xl shrink-0 pr-6 lg:translate-y-7 xl:translate-y-9">
                       <h2
@@ -2380,10 +2391,9 @@ export function ContinuousShowcase({
                       aria-hidden={!isCurrent}
                       style={{
                         opacity: idx === 0 ? 1 : 0,
-                        visibility: idx === 0 ? 'visible' : 'hidden',
                         pointerEvents: idx === 0 ? 'auto' : 'none',
                       }}
-                      className="absolute inset-x-0 bottom-0 w-full max-w-full box-border"
+                      className="hero-copy-layer absolute inset-x-0 bottom-0 w-full max-w-full box-border"
                     >
                       <div className="pr-4 sm:pr-10">
                         <h2
