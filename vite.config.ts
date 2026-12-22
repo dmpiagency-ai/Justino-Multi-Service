@@ -4,11 +4,56 @@ import fs from 'fs';
 import path from 'path';
 import {defineConfig} from 'vite';
 
+function resolveProductionSiteUrl(): string {
+  const explicit =
+    process.env.VITE_SITE_URL?.trim() ||
+    (process.env.APP_URL && process.env.APP_URL !== 'MY_APP_URL' ? process.env.APP_URL.trim() : '') ||
+    process.env.URL?.trim() ||
+    '';
+  if (explicit && /^https?:\/\//i.test(explicit)) {
+    return explicit.replace(/\/+$/, '');
+  }
+  const vercelProd = process.env.VERCEL_PROJECT_PRODUCTION_URL?.trim();
+  if (vercelProd) {
+    return `https://${vercelProd.replace(/^https?:\/\//i, '').replace(/\/+$/, '')}`;
+  }
+  return '';
+}
+
 export default defineConfig(() => {
+  const siteUrl = resolveProductionSiteUrl();
+
   return {
     plugins: [
       react(),
       tailwindcss(),
+      // Automatically upgrades canonical, og:url, og:image, twitter:image & Schema.org URLs
+      // whenever deployed on a custom domain (VITE_SITE_URL, Vercel production domain, or Netlify URL).
+      {
+        name: 'inject-production-domain-meta',
+        transformIndexHtml(html: string): string {
+          if (!siteUrl) return html;
+          let out = html
+            .replace(/content="\/og-justino\.jpg"/g, `content="${siteUrl}/og-justino.jpg"`)
+            .replace(/"logo": "\/apple-touch-icon\.png"/g, `"logo": "${siteUrl}/apple-touch-icon.png"`)
+            .replace(/"image": "\/og-justino\.jpg"/g, `"image": "${siteUrl}/og-justino.jpg"`)
+            .replace(
+              /"@type": "WebSite",\s*"name": "Justino Multi-Service",/,
+              `"@type": "WebSite",\n            "name": "Justino Multi-Service",\n            "url": "${siteUrl}/",`
+            )
+            .replace(
+              /"@type": "LocalBusiness",\s*"name": "Justino Multi-Service",/,
+              `"@type": "LocalBusiness",\n            "name": "Justino Multi-Service",\n            "url": "${siteUrl}/",`
+            );
+          if (!out.includes('rel="canonical"')) {
+            out = out.replace(
+              '<meta property="og:type" content="website" />',
+              `<link rel="canonical" href="${siteUrl}/" />\n    <meta property="og:url" content="${siteUrl}/" />\n    <meta property="og:type" content="website" />`
+            );
+          }
+          return out;
+        },
+      },
       // Copies src/assets into dist/ so root-relative URLs like
       // "/src/assets/images/..." (e.g. generate_image output) still resolve
       // in production builds. Do not remove.

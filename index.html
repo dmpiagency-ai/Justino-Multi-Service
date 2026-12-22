@@ -3,29 +3,52 @@
   <head>
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover" />
-    <title>Justino Multi-Service | Loja Física na Cidade de Maputo e Grupo VIP</title>
+    <title>Justino Multi-Service — Loja Física em Maputo &amp; Grupo VIP</title>
+    <meta name="application-name" content="Justino Multi-Service" />
+    <meta name="apple-mobile-web-app-title" content="Justino" />
+    <meta name="apple-mobile-web-app-capable" content="yes" />
+    <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+    <meta name="theme-color" content="#0D0E10" />
     <meta
       name="description"
       content="Loja física de smartphones, computadores e acessórios na Cidade de Maputo, com Grupo VIP diário no WhatsApp para TVs, gaming, eletrodomésticos, viaturas e casas."
     />
+
+    <!-- Brand Favicons, Apple Touch Icon & Web App Manifest -->
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" />
+    <link rel="icon" type="image/png" href="/favicon-96x96.png" sizes="96x96" />
+    <link rel="shortcut icon" href="/favicon.ico" />
+    <link rel="apple-touch-icon" sizes="180x180" href="/apple-touch-icon.png" />
+    <link rel="manifest" href="/site.webmanifest" />
+
+    <!-- Open Graph / WhatsApp / Social Preview -->
     <meta property="og:type" content="website" />
     <meta property="og:locale" content="pt_MZ" />
     <meta property="og:site_name" content="Justino Multi-Service" />
-    <meta property="og:title" content="Justino Multi-Service | Maputo e Matola" />
+    <meta property="og:title" content="Justino Multi-Service — Loja Física em Maputo &amp; Grupo VIP" />
     <meta
       property="og:description"
       content="Smartphones, computadores e acessórios na nossa loja física, além de oportunidades diárias de TVs, gaming, eletrodomésticos, viaturas e casas no Grupo VIP."
     />
     <meta property="og:image" content="/og-justino.jpg" />
-    <meta property="og:image:alt" content="Justino Multi-Service — Smartphones, Viaturas, Gaming, TVs & Portáteis e Casas em Maputo e Matola" />
+    <meta property="og:image:type" content="image/jpeg" />
+    <meta property="og:image:width" content="1200" />
+    <meta property="og:image:height" content="670" />
+    <meta
+      property="og:image:alt"
+      content="Justino Multi-Service — Smartphones, Viaturas, Gaming, TVs &amp; Portáteis e Casas em Maputo e Matola"
+    />
+
+    <!-- X / Twitter Card -->
     <meta name="twitter:card" content="summary_large_image" />
-    <meta name="twitter:title" content="Justino Multi-Service | Maputo e Matola" />
+    <meta name="twitter:title" content="Justino Multi-Service — Loja Física em Maputo &amp; Grupo VIP" />
     <meta
       name="twitter:description"
       content="Loja física na Cidade de Maputo e Grupo VIP diário no WhatsApp: smartphones, computadores, acessórios, TVs, gaming, eletrodomésticos, viaturas e casas."
     />
     <meta name="twitter:image" content="/og-justino.jpg" />
-    <meta name="theme-color" content="#0D0E10" />
+
+    <!-- Critical Hero First-Frame & Master Manifest Preload -->
     <link
       rel="preload"
       as="image"
@@ -40,6 +63,8 @@
       type="application/json"
       crossorigin="anonymous"
     />
+
+    <!-- Non-Render-Blocking Editorial Typography -->
     <link rel="preconnect" href="https://fonts.googleapis.com" />
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
     <link
@@ -54,52 +79,65 @@
         rel="stylesheet"
       />
     </noscript>
+
+    <!-- Google Site Name (WebSite) + LocalBusiness Structured Data -->
     <script type="application/ld+json">
       {
         "@context": "https://schema.org",
-        "@type": "LocalBusiness",
-        "name": "Justino Multi-Service",
-        "description": "Loja física de smartphones, computadores e acessórios na Cidade de Maputo, com Grupo VIP no WhatsApp para TVs, som, portáteis, gaming, eletrodomésticos, viaturas e casas para venda ou aluguer.",
-        "image": "/og-justino.jpg",
-        "telephone": "+258845215325",
-        "areaServed": [
+        "@graph": [
           {
-            "@type": "City",
-            "name": "Maputo"
+            "@type": "WebSite",
+            "name": "Justino Multi-Service",
+            "alternateName": ["Justino", "Justino Multi-Service Maputo"],
+            "inLanguage": "pt-MZ"
           },
           {
-            "@type": "City",
-            "name": "Matola"
-          }
-        ],
-        "address": {
-          "@type": "PostalAddress",
-          "addressLocality": "Maputo",
-          "addressCountry": "MZ"
-        },
-        "contactPoint": [
-          {
-            "@type": "ContactPoint",
+            "@type": "LocalBusiness",
+            "name": "Justino Multi-Service",
+            "description": "Loja física de smartphones, computadores e acessórios na Cidade de Maputo, com Grupo VIP no WhatsApp para TVs, som, portáteis, gaming, eletrodomésticos, viaturas e casas para venda ou aluguer.",
+            "logo": "/apple-touch-icon.png",
+            "image": "/og-justino.jpg",
             "telephone": "+258845215325",
-            "contactType": "sales",
-            "availableLanguage": ["pt"]
-          },
-          {
-            "@type": "ContactPoint",
-            "telephone": "+258875215325",
-            "contactType": "customer service",
-            "availableLanguage": ["pt"]
+            "areaServed": [
+              {
+                "@type": "City",
+                "name": "Maputo"
+              },
+              {
+                "@type": "City",
+                "name": "Matola"
+              }
+            ],
+            "address": {
+              "@type": "PostalAddress",
+              "addressLocality": "Maputo",
+              "addressCountry": "MZ"
+            },
+            "contactPoint": [
+              {
+                "@type": "ContactPoint",
+                "telephone": "+258845215325",
+                "contactType": "sales",
+                "availableLanguage": ["pt"]
+              },
+              {
+                "@type": "ContactPoint",
+                "telephone": "+258875215325",
+                "contactType": "customer service",
+                "availableLanguage": ["pt"]
+              }
+            ],
+            "knowsAbout": [
+              "Smartphones",
+              "Computadores e Portáteis",
+              "Acessórios",
+              "Viaturas",
+              "Gaming",
+              "Smart TVs e Sistemas de Som",
+              "Eletrodomésticos",
+              "Venda e Aluguer de Casas"
+            ]
           }
-        ],
-        "knowsAbout": [
-          "Smartphones",
-          "Computadores e Portáteis",
-          "Acessórios",
-          "Viaturas",
-          "Gaming",
-          "Smart TVs e Sistemas de Som",
-          "Eletrodomésticos",
-          "Venda e Aluguer de Casas"
         ]
       }
     </script>

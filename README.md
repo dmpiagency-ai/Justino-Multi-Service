@@ -1,19 +1,22 @@
-<div align="center">
-<img width="1200" height="475" alt="GHBanner" src="https://github.com/user-attachments/assets/0aa67016-6eaf-458a-adb2-6e31a0763ed6" />
-</div>
+# Justino Multi-Service — Showroom 3D
 
-# Run and deploy your AI Studio app
+Showroom interativo 3D/4D da **Justino Multi-Service** (Loja física na Cidade de Maputo e Grupo VIP diário no WhatsApp para smartphones, computadores, TVs, gaming, eletrodomésticos, viaturas e casas).
 
-This contains everything you need to run your app locally.
-https://ai.studio/apps/8114e266-55c9-4074-b74b-e029470d6fb7
+## Desenvolvimento local
 
-## Run Locally
+```bash
+npm install
+npm run dev
+```
 
-**Prerequisites:**  Node.js
+## Build de produção (Vercel / Cloudflare / Netlify)
 
+```bash
+npm run build
+```
 
-1. Install dependencies:
-   `npm install`
-2. Set the `GEMINI_API_KEY` in [.env.local](.env.local) to your Gemini API key
-3. Run the app:
-   `npm run dev`
+- **Favicons, PWA & Identidade de Domínio**: `public/favicon.svg`, `public/favicon.ico`, `public/favicon-96x96.png`, `public/apple-touch-icon.png`, `public/site.webmanifest` e dados estruturados `WebSite` + `LocalBusiness` (Google Site Name & OpenGraph).
+- **Variáveis opcionais (`.env`)**:
+  - `VITE_SITE_URL`: URL canónico do domínio personalizado (detetado automaticamente no Vercel via `VERCEL_PROJECT_PRODUCTION_URL` se omitido).
+  - `VITE_VIP_GROUP_URL`: Link oficial de convite para o Grupo VIP do WhatsApp.
+  - `VITE_MEDIA_BASE_URL`: Prefixo opcional de CDN / Cloudflare R2 para `/frames/*`.
