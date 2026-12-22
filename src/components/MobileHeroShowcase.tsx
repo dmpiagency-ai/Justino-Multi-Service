@@ -11,7 +11,7 @@ import { ArrowDown, ArrowUpRight, ChevronRight, RotateCcw } from 'lucide-react';
 import { MEDIA_CHAPTERS, type MediaChapterConfig, type MediaChapterId } from '../data/chapters';
 import { resolveMediaAssetUrl } from '../config/media';
 import { resolveChapterCtaUrl } from '../utils/scrolly';
-import { DepthHeroStage } from './DepthHeroStage';
+import { ScrubHeroVideo } from './ScrubHeroVideo';
 import {
   MOBILE_END_HOLD_MS,
   MOBILE_HERO_SLIDES,
@@ -114,11 +114,11 @@ export const MobileHeroShowcase = forwardRef<
   const lastCounterExtendRef = useRef<number>(0);
   const progressRafRef = useRef<number>(0);
 
-  const isDepthEnabled = useMemo(() => {
+  const isScrubEnabled = useMemo(() => {
     if (typeof window === 'undefined') return true;
-    return new URLSearchParams(window.location.search).get('depth') !== '0';
+    return new URLSearchParams(window.location.search).get('scrub') !== '0';
   }, []);
-  const isDepthActiveOnHero1 = isDepthEnabled;
+  const isScrubActiveOnHero1 = isScrubEnabled;
 
   const allowVideo = !saveData && !reducedMotion;
 
@@ -559,7 +559,7 @@ export const MobileHeroShowcase = forwardRef<
     });
 
     return () => observer.disconnect();
-  }, [resetSlidePlayback]);
+  }, [isScrubActiveOnHero1, resetSlidePlayback]);
 
   // Single passive rAF scroll listener drives both activeIndex sync and 2.5D GPU swipe parallax
   useEffect(() => {
@@ -621,12 +621,11 @@ export const MobileHeroShowcase = forwardRef<
     const staleReadyIndices: number[] = [];
 
     for (let i = 0; i < MOBILE_HERO_SLIDES.length; i++) {
-      // Cena 1 uses DepthHeroStage when active (no video playback / progress loop / auto-advance)
-      if (i === 0 && isDepthActiveOnHero1) {
+      // Cena 1 uses ScrubHeroVideo (finger-controlled All-Intra MP4 Blob — no autoplay / auto-advance)
+      if (i === 0 && isScrubActiveOnHero1) {
         if (activeIndex === 0) {
           clearAutoAdvanceTimer();
           stopProgressLoop();
-          writeBarScale(0, 1);
         }
         continue;
       }
@@ -748,7 +747,7 @@ export const MobileHeroShowcase = forwardRef<
     activeIndex,
     allowVideo,
     clearAutoAdvanceTimer,
-    isDepthActiveOnHero1,
+    isScrubActiveOnHero1,
     isHeroInView,
     isTabHidden,
     reducedMotion,
@@ -774,7 +773,7 @@ export const MobileHeroShowcase = forwardRef<
       data-save-data={saveData ? 'true' : 'false'}
       data-has-interacted={hasUserInteracted ? 'true' : 'false'}
       data-video-ended={endedSlides[activeIndex] ? 'true' : 'false'}
-      data-depth-hero-mode={isDepthActiveOnHero1 ? 'on' : 'off'}
+      data-scrub-hero-mode={isScrubActiveOnHero1 ? 'on' : 'off'}
       className="relative z-10 w-full h-[100svh] bg-[#0D0E10] overflow-x-clip select-none"
     >
       {/* Original Right-Edge Vertical Progress Rail with Animated Chapter Counter (01 / 05 .. 05 / 05) */}
@@ -788,13 +787,15 @@ export const MobileHeroShowcase = forwardRef<
           const isActive = idx === activeIndex;
           const isPast = idx < activeIndex;
           const isEnded = Boolean(endedSlides[idx]);
-          const isDepthBar = idx === 0 && isDepthActiveOnHero1;
+          const isScrubBar = idx === 0 && isScrubActiveOnHero1;
           const isStaticBar =
-            isDepthBar || !allowVideo || Boolean(failedVideos[idx]) || Boolean(autoplayBlocked[idx]);
+            !allowVideo || Boolean(failedVideos[idx]) || Boolean(autoplayBlocked[idx]);
           const initialScale = isActive
-            ? isStaticBar || isEnded
-              ? 1
-              : 0
+            ? isScrubBar
+              ? 0
+              : isStaticBar || isEnded
+                ? 1
+                : 0
             : 0;
           const counterVisible = isActive && showCounter && isHeroInView;
           const totalFormatted = String(MOBILE_HERO_SLIDES.length).padStart(2, '0');
@@ -879,9 +880,9 @@ export const MobileHeroShowcase = forwardRef<
           const ctaUrl = resolveChapterCtaUrl(chapter, vipUrl);
           const posterUrl = resolveMediaAssetUrl(slide.imagePath);
           const videoUrl = chapter.mobileVideoUrl;
-          const isDepthSlide = idx === 0 && isDepthActiveOnHero1;
+          const isScrubSlide = idx === 0 && isScrubActiveOnHero1;
           const loadState = resolveSlideVideoLoadState(idx, activeIndex, {
-            allowVideo: !isDepthSlide && allowVideo && Boolean(videoUrl),
+            allowVideo: !isScrubSlide && allowVideo && Boolean(videoUrl),
           });
           const isVideoReady = Boolean(readyVideos[idx]);
           const isVideoFailed = Boolean(failedVideos[idx]);
@@ -889,9 +890,9 @@ export const MobileHeroShowcase = forwardRef<
           const isEnded = Boolean(endedSlides[idx]);
           const isActive = idx === activeIndex;
           const isVideoVisible =
-            !isDepthSlide && loadState.shouldAttachSrc && isVideoReady && !isVideoFailed && allowVideo;
+            !isScrubSlide && loadState.shouldAttachSrc && isVideoReady && !isVideoFailed && allowVideo;
           const isBreathing =
-            !isDepthSlide &&
+            !isScrubSlide &&
             isActive &&
             isEnded &&
             isVideoVisible &&
@@ -899,7 +900,7 @@ export const MobileHeroShowcase = forwardRef<
             !isTabHidden &&
             !reducedMotion;
           const canShowReplay =
-            !isDepthSlide &&
+            !isScrubSlide &&
             isActive &&
             isEnded &&
             isVideoVisible &&
@@ -942,15 +943,15 @@ export const MobileHeroShowcase = forwardRef<
                     style={{ transform: `translate3d(0, ${slide.liftPct}%, 0)` }}
                     className="absolute inset-0"
                   >
-                    {isDepthSlide ? (
-                      <DepthHeroStage
-                        imageSrc={resolveMediaAssetUrl('/frames/smartphones/frame_060.webp')}
-                        depthSrc={resolveMediaAssetUrl('/depth/01-smartphones-depth.png')}
+                    {isScrubSlide ? (
+                      <ScrubHeroVideo
+                        videoSrc={resolveMediaAssetUrl('/videos/01-smartphones-scrub.mp4')}
+                        posterSrc={posterUrl}
                         alt={slide.imageAlt}
-                        objectPosition={{ x: 0.5, y: 0.46 }}
-                        strength={0.026}
-                        overscan={1.055}
+                        objectPositionClass={slide.objectPositionClass}
                         reducedMotion={reducedMotion}
+                        saveData={saveData}
+                        onProgressChange={(p) => writeBarScale(0, p)}
                         className="absolute inset-0 w-full h-full"
                       />
                     ) : (
