@@ -3,6 +3,7 @@ import {
   useCallback,
   useEffect,
   useImperativeHandle,
+  useMemo,
   useRef,
   useState,
 } from 'react';
@@ -10,6 +11,7 @@ import { ArrowDown, ArrowUpRight, ChevronRight, RotateCcw } from 'lucide-react';
 import { MEDIA_CHAPTERS, type MediaChapterConfig, type MediaChapterId } from '../data/chapters';
 import { resolveMediaAssetUrl } from '../config/media';
 import { resolveChapterCtaUrl } from '../utils/scrolly';
+import { DepthHeroStage } from './DepthHeroStage';
 import {
   MOBILE_END_HOLD_MS,
   MOBILE_HERO_SLIDES,
@@ -111,6 +113,12 @@ export const MobileHeroShowcase = forwardRef<
   const counterVisibleRef = useRef<boolean>(true);
   const lastCounterExtendRef = useRef<number>(0);
   const progressRafRef = useRef<number>(0);
+
+  const isDepthEnabled = useMemo(() => {
+    if (typeof window === 'undefined') return true;
+    return new URLSearchParams(window.location.search).get('depth') !== '0';
+  }, []);
+  const isDepthActiveOnHero1 = isDepthEnabled;
 
   const allowVideo = !saveData && !reducedMotion;
 
@@ -389,12 +397,14 @@ export const MobileHeroShowcase = forwardRef<
       const mediaEl = mediaParallaxRefs.current[i];
       const copyEl = copyParallaxRefs.current[i];
 
+      // Strictly keep all title/subtext/CTA copy static (zero parallax, fade, or displacement)
+      if (copyEl) {
+        copyEl.style.transform = '';
+        copyEl.style.opacity = '';
+      }
+
       if (disableMotion) {
         if (mediaEl) mediaEl.style.transform = '';
-        if (copyEl) {
-          copyEl.style.transform = '';
-          copyEl.style.opacity = '';
-        }
         continue;
       }
 
@@ -406,12 +416,6 @@ export const MobileHeroShowcase = forwardRef<
         mediaEl.style.transform = isAtRest
           ? 'translate3d(0, 0, 0) scale(1)'
           : `translate3d(${p.mediaTranslatePct.toFixed(3)}%, 0, 0) scale(${p.mediaScale.toFixed(4)})`;
-      }
-      if (copyEl) {
-        copyEl.style.transform = isAtRest
-          ? 'translate3d(0, 0, 0)'
-          : `translate3d(${p.copyTranslatePx.toFixed(2)}px, 0, 0)`;
-        copyEl.style.opacity = isAtRest ? '1' : p.copyOpacity.toFixed(3);
       }
     }
   }, []);
@@ -617,6 +621,16 @@ export const MobileHeroShowcase = forwardRef<
     const staleReadyIndices: number[] = [];
 
     for (let i = 0; i < MOBILE_HERO_SLIDES.length; i++) {
+      // Cena 1 uses DepthHeroStage when active (no video playback / progress loop / auto-advance)
+      if (i === 0 && isDepthActiveOnHero1) {
+        if (activeIndex === 0) {
+          clearAutoAdvanceTimer();
+          stopProgressLoop();
+          writeBarScale(0, 1);
+        }
+        continue;
+      }
+
       const video = videoRefs.current[i];
       const loadState = resolveSlideVideoLoadState(i, activeIndex, { allowVideo });
       const isEnded = Boolean(endedSlidesRef.current[i]);
@@ -733,6 +747,8 @@ export const MobileHeroShowcase = forwardRef<
   }, [
     activeIndex,
     allowVideo,
+    clearAutoAdvanceTimer,
+    isDepthActiveOnHero1,
     isHeroInView,
     isTabHidden,
     reducedMotion,
@@ -758,6 +774,7 @@ export const MobileHeroShowcase = forwardRef<
       data-save-data={saveData ? 'true' : 'false'}
       data-has-interacted={hasUserInteracted ? 'true' : 'false'}
       data-video-ended={endedSlides[activeIndex] ? 'true' : 'false'}
+      data-depth-hero-mode={isDepthActiveOnHero1 ? 'on' : 'off'}
       className="relative z-10 w-full h-[100svh] bg-[#0D0E10] overflow-x-clip select-none"
     >
       {/* Original Right-Edge Vertical Progress Rail with Animated Chapter Counter (01 / 05 .. 05 / 05) */}
@@ -771,8 +788,9 @@ export const MobileHeroShowcase = forwardRef<
           const isActive = idx === activeIndex;
           const isPast = idx < activeIndex;
           const isEnded = Boolean(endedSlides[idx]);
+          const isDepthBar = idx === 0 && isDepthActiveOnHero1;
           const isStaticBar =
-            !allowVideo || Boolean(failedVideos[idx]) || Boolean(autoplayBlocked[idx]);
+            isDepthBar || !allowVideo || Boolean(failedVideos[idx]) || Boolean(autoplayBlocked[idx]);
           const initialScale = isActive
             ? isStaticBar || isEnded
               ? 1
@@ -861,8 +879,9 @@ export const MobileHeroShowcase = forwardRef<
           const ctaUrl = resolveChapterCtaUrl(chapter, vipUrl);
           const posterUrl = resolveMediaAssetUrl(slide.imagePath);
           const videoUrl = chapter.mobileVideoUrl;
+          const isDepthSlide = idx === 0 && isDepthActiveOnHero1;
           const loadState = resolveSlideVideoLoadState(idx, activeIndex, {
-            allowVideo: allowVideo && Boolean(videoUrl),
+            allowVideo: !isDepthSlide && allowVideo && Boolean(videoUrl),
           });
           const isVideoReady = Boolean(readyVideos[idx]);
           const isVideoFailed = Boolean(failedVideos[idx]);
@@ -870,8 +889,9 @@ export const MobileHeroShowcase = forwardRef<
           const isEnded = Boolean(endedSlides[idx]);
           const isActive = idx === activeIndex;
           const isVideoVisible =
-            loadState.shouldAttachSrc && isVideoReady && !isVideoFailed && allowVideo;
+            !isDepthSlide && loadState.shouldAttachSrc && isVideoReady && !isVideoFailed && allowVideo;
           const isBreathing =
+            !isDepthSlide &&
             isActive &&
             isEnded &&
             isVideoVisible &&
@@ -879,7 +899,13 @@ export const MobileHeroShowcase = forwardRef<
             !isTabHidden &&
             !reducedMotion;
           const canShowReplay =
-            isActive && isEnded && isVideoVisible && allowVideo && !isVideoFailed && !isBlocked;
+            !isDepthSlide &&
+            isActive &&
+            isEnded &&
+            isVideoVisible &&
+            allowVideo &&
+            !isVideoFailed &&
+            !isBlocked;
           const isFinalCtaHighlighted = idx === MOBILE_HERO_SLIDES.length - 1 && isEnded;
           const isImageFailed = Boolean(failedImages[slide.id]);
           const nextSlide = MOBILE_HERO_SLIDES[idx + 1] ?? null;
@@ -916,72 +942,87 @@ export const MobileHeroShowcase = forwardRef<
                     style={{ transform: `translate3d(0, ${slide.liftPct}%, 0)` }}
                     className="absolute inset-0"
                   >
-                    {/* Permanent Crisp WebP Poster Layer (instant paint + anti-black-flash & Save-Data fallback) */}
-                    {!isImageFailed ? (
-                      <img
-                        src={posterUrl}
+                    {isDepthSlide ? (
+                      <DepthHeroStage
+                        imageSrc={resolveMediaAssetUrl('/frames/smartphones/frame_060.webp')}
+                        depthSrc={resolveMediaAssetUrl('/depth/01-smartphones-depth.png')}
                         alt={slide.imageAlt}
-                        referrerPolicy="no-referrer"
-                        decoding="async"
-                        loading={idx <= 1 ? 'eager' : 'lazy'}
-                        fetchPriority={idx === 0 ? 'high' : undefined}
-                        draggable={false}
-                        onError={() =>
-                          setFailedImages((prev) =>
-                            prev[slide.id] ? prev : { ...prev, [slide.id]: true }
-                          )
-                        }
-                        className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none`}
+                        objectPosition={{ x: 0.5, y: 0.46 }}
+                        strength={0.026}
+                        overscan={1.055}
+                        reducedMotion={reducedMotion}
+                        className="absolute inset-0 w-full h-full"
                       />
                     ) : (
-                      <div
-                        aria-hidden="true"
-                        className="absolute inset-0 bg-[radial-gradient(ellipse_75%_55%_at_50%_42%,#1E2026_0%,#0D0E10_76%)]"
-                      />
-                    )}
+                      <>
+                        {/* Permanent Crisp WebP Poster Layer (instant paint + anti-black-flash & Save-Data fallback) */}
+                        {!isImageFailed ? (
+                          <img
+                            src={posterUrl}
+                            alt={slide.imageAlt}
+                            referrerPolicy="no-referrer"
+                            decoding="async"
+                            loading={idx <= 1 ? 'eager' : 'lazy'}
+                            fetchPriority={idx === 0 ? 'high' : undefined}
+                            draggable={false}
+                            onError={() =>
+                              setFailedImages((prev) =>
+                                prev[slide.id] ? prev : { ...prev, [slide.id]: true }
+                              )
+                            }
+                            className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none`}
+                          />
+                        ) : (
+                          <div
+                            aria-hidden="true"
+                            className="absolute inset-0 bg-[radial-gradient(ellipse_75%_55%_at_50%_42%,#1E2026_0%,#0D0E10_76%)]"
+                          />
+                        )}
 
-                    {/* One-Shot Cloudinary H.264 Video Layer (no loop — attached strictly within +/-1 of activeIndex) */}
-                    <video
-                      ref={(el) => {
-                        videoRefs.current[idx] = el;
-                      }}
-                      src={loadState.shouldAttachSrc ? videoUrl : undefined}
-                      preload={loadState.preload}
-                      muted
-                      playsInline
-                      disablePictureInPicture
-                      disableRemotePlayback
-                      aria-hidden="true"
-                      data-testid={`mobile-video-${slide.id}`}
-                      data-video-ready={isVideoReady ? 'true' : 'false'}
-                      data-video-ended={isEnded ? 'true' : 'false'}
-                      data-video-preload={loadState.preload}
-                      onLoadedData={(e) => {
-                        if (e.currentTarget.readyState >= 2) {
-                          markVideoReady(idx);
-                        }
-                      }}
-                      onPlaying={() => {
-                        markVideoReady(idx);
-                        if (
-                          activeIndexRef.current === idx &&
-                          isHeroInViewRef.current &&
-                          !isTabHiddenRef.current &&
-                          !endedSlidesRef.current[idx]
-                        ) {
-                          startProgressLoop(idx);
-                        }
-                      }}
-                      onEnded={() => handleVideoEnded(idx)}
-                      onError={() => {
-                        if (loadState.shouldAttachSrc) {
-                          markVideoFailed(idx);
-                        }
-                      }}
-                      className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none transition-opacity duration-300 ease-out ${
-                        isVideoVisible ? 'opacity-100' : 'opacity-0'
-                      }`}
-                    />
+                        {/* One-Shot Cloudinary H.264 Video Layer (no loop — attached strictly within +/-1 of activeIndex) */}
+                        <video
+                          ref={(el) => {
+                            videoRefs.current[idx] = el;
+                          }}
+                          src={loadState.shouldAttachSrc ? videoUrl : undefined}
+                          preload={loadState.preload}
+                          muted
+                          playsInline
+                          disablePictureInPicture
+                          disableRemotePlayback
+                          aria-hidden="true"
+                          data-testid={`mobile-video-${slide.id}`}
+                          data-video-ready={isVideoReady ? 'true' : 'false'}
+                          data-video-ended={isEnded ? 'true' : 'false'}
+                          data-video-preload={loadState.preload}
+                          onLoadedData={(e) => {
+                            if (e.currentTarget.readyState >= 2) {
+                              markVideoReady(idx);
+                            }
+                          }}
+                          onPlaying={() => {
+                            markVideoReady(idx);
+                            if (
+                              activeIndexRef.current === idx &&
+                              isHeroInViewRef.current &&
+                              !isTabHiddenRef.current &&
+                              !endedSlidesRef.current[idx]
+                            ) {
+                              startProgressLoop(idx);
+                            }
+                          }}
+                          onEnded={() => handleVideoEnded(idx)}
+                          onError={() => {
+                            if (loadState.shouldAttachSrc) {
+                              markVideoFailed(idx);
+                            }
+                          }}
+                          className={`absolute inset-0 w-full h-full object-cover ${slide.objectPositionClass} pointer-events-none transition-opacity duration-300 ease-out ${
+                            isVideoVisible ? 'opacity-100' : 'opacity-0'
+                          }`}
+                        />
+                      </>
+                    )}
 
                     {/* Seamless Bottom Feather melting lifted media edge directly into #0D0E10 floor */}
                     <div
@@ -1038,14 +1079,14 @@ export const MobileHeroShowcase = forwardRef<
                 />
               </button>
 
-              {/* Editorial Copy + Primary Magenta CTA + Discreet Swipe / Downward Cue */}
-              <div className="relative z-20 w-full h-full flex flex-col justify-end px-5 sm:px-8 pb-[max(3.75rem,calc(env(safe-area-inset-bottom)+2.75rem))] box-border">
+              {/* Editorial Copy + Primary Circular Arrow CTA + Discreet Swipe / Downward Cue */}
+              <div className="pointer-events-none relative z-20 w-full h-full flex flex-col justify-end px-5 sm:px-8 pb-[max(3.75rem,calc(env(safe-area-inset-bottom)+2.75rem))] box-border">
                 <div
                   ref={(el) => {
                     copyParallaxRefs.current[idx] = el;
                   }}
                   data-testid={`mobile-parallax-copy-${slide.id}`}
-                  className="max-w-lg will-change-[transform,opacity]"
+                  className="max-w-lg"
                 >
                   <div className="pr-4 sm:pr-10">
                     <div className="flex items-end justify-between gap-3">
@@ -1065,7 +1106,7 @@ export const MobileHeroShowcase = forwardRef<
                             scrollTrackToSlide(idx + 1);
                           }}
                           aria-label={`Próxima categoria: ${nextSlide.shortLabel}`}
-                          className="min-h-[36px] -mb-0.5 pl-2 inline-flex items-center gap-0.5 font-sans text-[12px] font-normal text-[#A1A6B3]/85 active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
+                          className="pointer-events-auto min-h-[36px] -mb-0.5 pl-2 inline-flex items-center gap-0.5 font-sans text-[12px] font-normal text-[#A1A6B3]/85 active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
                         >
                           <span>Deslize</span>
                           <ChevronRight
@@ -1096,7 +1137,7 @@ export const MobileHeroShowcase = forwardRef<
                         markUserInteracted();
                         onScrollToSection('presenca');
                       }}
-                      className="min-h-[44px] pr-2 inline-flex items-center gap-1.5 font-sans text-[12.5px] font-normal text-[#A1A6B3] active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
+                      className="pointer-events-auto min-h-[44px] pr-2 inline-flex items-center gap-1.5 font-sans text-[12.5px] font-normal text-[#A1A6B3] active:text-[#F8F8F6] whitespace-nowrap shrink-0 touch-press focus-ivory cursor-pointer"
                     >
                       <span>Quem somos</span>
                       <ArrowDown
@@ -1116,12 +1157,12 @@ export const MobileHeroShowcase = forwardRef<
                       data-cta-style={chapter.ctaStyle}
                       className={
                         chapter.ctaStyle === 'icon'
-                          ? `group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory shrink-0 focus-ivory transition-[border-color,background-color,box-shadow] duration-300 ${
+                          ? `pointer-events-auto group btn-glass w-12 h-12 rounded-full inline-flex items-center justify-center text-ivory shrink-0 focus-ivory transition-[border-color,background-color,box-shadow] duration-300 ${
                               isFinalCtaHighlighted
                                 ? 'border-white/55 shadow-[0_0_24px_rgba(247,244,239,0.22)]'
                                 : ''
                             }`
-                          : 'group btn-glass min-h-[46px] pl-5 pr-4 rounded-full inline-flex items-center justify-center gap-2 font-sans text-[14px] font-medium text-ivory whitespace-nowrap shrink-0 focus-ivory'
+                          : 'pointer-events-auto group btn-glass min-h-[46px] pl-5 pr-4 rounded-full inline-flex items-center justify-center gap-2 font-sans text-[14px] font-medium text-ivory whitespace-nowrap shrink-0 focus-ivory'
                       }
                     >
                       {chapter.ctaStyle === 'text' ? <span>{chapter.inquiryLabel}</span> : null}
